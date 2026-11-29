@@ -1,0 +1,18 @@
+{
+  "include": [
+    "deploy.py", 
+    "run.py", 
+    "manifest.json", 
+    "cfg.json", 
+    "docker-compose.yml",
+    "scripts/core.py", 
+    "scripts/agents.py", 
+    "scripts/round.py", 
+    "scripts/runner.py",
+    "prompts/base_system.md", 
+    "prompts/user_task.md", 
+    "prompts/genesis.md",
+    "scripts/runner.py",
+    "scripts/llm.py"
+  ]
+}

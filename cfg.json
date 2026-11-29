@@ -1,0 +1,20 @@
+{
+  "seed": 42,
+  "rounds": 3,
+  "agent_type": "llm",
+  "budget": { "total_pool_s": 6.0 },
+  "llm": {
+    "host": "127.0.0.1",
+    "port": 8090,
+    "max_tokens": 600,
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64
+  },
+  "agents": [
+    { "name": "Alice", "behavior": "fast" },
+    { "name": "Bob",   "behavior": "greedy" },
+    { "name": "Carol", "behavior": "idle" }
+  ],
+  "stub": { "action_min_s": 0.05, "action_max_s": 0.25, "fast_max_actions": 3 }
+}
