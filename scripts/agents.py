@@ -64,7 +64,7 @@ class StubAgent:
 class LLMAgent:
     """Tool loop: generate -> execute tool calls -> append results -> repeat."""
 
-    def __init__(self, state, client, cfg, system_prompt, task, container):
+    def __init__(self, state, client, cfg, system_prompt, task, container, state_dir="state"):
         self.name = state.name
         self.behavior = "llm"
         self._client = client
@@ -72,6 +72,7 @@ class LLMAgent:
         self._system = system_prompt
         self._task = task
         self._container = container
+        self._state_dir = state_dir
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
         import json
