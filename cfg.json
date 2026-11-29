@@ -1,8 +1,8 @@
 {
   "seed": 42,
-  "rounds": 3,
+  "rounds": 2,
   "agent_type": "llm",
-  "budget": { "total_pool_s": 6.0 },
+  "budget": { "total_pool_s": 45.0 },
   "llm": {
     "host": "127.0.0.1",
     "port": 8090,

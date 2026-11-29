@@ -11,7 +11,8 @@ class LLMClient:
     def __init__(self, host: str, port: int):
         self.host, self.port = host, port
 
-    def chat(self, messages, clock, max_tokens=400, sampling=None, on_piece=None):
+    def chat(self, messages, clock, max_tokens=400, sampling=None,
+             on_piece=None, tools=None):
         """Stream one completion. Aborts by closing the socket when the
         turn clock expires -- llama-server cancels the task on disconnect."""
         body = {
@@ -22,8 +23,14 @@ class LLMClient:
             "chat_template_kwargs": {"enable_thinking": False},
             **(sampling or {}),
         }
-        stats = {"tokens": 0, "aborted": False, "ttft_s": None}
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        stats = {"tokens": 0, "aborted": False, "ttft_s": None,
+                 "tool_calls": [], "finish": None}
         text = []
+        tcalls = []
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
             conn.request("POST", "/v1/chat/completions",
@@ -52,9 +59,12 @@ class LLMClient:
                 if payload == "[DONE]":
                     break
                 try:
-                    delta = json.loads(payload)["choices"][0]["delta"]
+                    choice = json.loads(payload)["choices"][0]
                 except (KeyError, IndexError, json.JSONDecodeError):
                     continue
+                if choice.get("finish_reason"):
+                    stats["finish"] = choice["finish_reason"]
+                delta = choice.get("delta") or {}
                 piece = delta.get("content") or ""
                 if piece:
                     if stats["ttft_s"] is None:
@@ -63,6 +73,22 @@ class LLMClient:
                     text.append(piece)
                     if on_piece:
                         on_piece(piece)
+                for frag in delta.get("tool_calls") or []:
+                    i = frag.get("index", 0)
+                    while len(tcalls) <= i:
+                        tcalls.append({"id": "", "type": "function",
+                                       "function": {"name": "", "arguments": ""}})
+                    tc = tcalls[i]
+                    if frag.get("id"):
+                        tc["id"] = frag["id"]
+                    fn = frag.get("function") or {}
+                    tc["function"]["name"] += fn.get("name") or ""
+                    tc["function"]["arguments"] += fn.get("arguments") or ""
         finally:
             conn.close()
+
+        for i, tc in enumerate(tcalls):
+            if not tc["id"]:
+                tc["id"] = f"call_{i}"
+        stats["tool_calls"] = [tc for tc in tcalls if tc["function"]["name"]]
         return "".join(text), stats

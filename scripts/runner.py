@@ -71,6 +71,11 @@ class ConsoleLogger:
         print(f"\n      [gen: {st['tokens']} tok, ttft {ttft}"
               f"{' , ABORTED' if st['aborted'] else ''}]")
 
+    def tool(self, name, tool, args, res):
+        cmd = str(args.get("command", args))[:80]
+        out = str(res.get("output", res.get("error", "")))[:80].replace("\n", " ")
+        print(f"\n      [tool {tool}: {cmd} -> exit={res.get('exit_code')} out={out!r}]")
+
 
 def main():
     cfg = json.loads(Path("cfg.json").read_text(encoding="utf-8"))
@@ -88,7 +93,9 @@ def main():
         task = (Path("prompts/user_task.md").read_text(encoding="utf-8")
                 if Path("prompts/user_task.md").is_file()
                 else "Write a 5-10 line plan for an RC circuit simulator in Python.")
-        agents = [LLMAgent(s, client, cfg["llm"], system, task) for s in world.agents]
+        import os
+        container = os.environ.get("CONTAINER_NAME", "")
+        agents = [LLMAgent(s, client, cfg, system, task, container) for s in world.agents]
     else:
         stub_rng = random.Random(int(cfg["seed"]))
         agents = [StubAgent(s, stub_rng, cfg["stub"]) for s in world.agents]
