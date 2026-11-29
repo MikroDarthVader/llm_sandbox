@@ -12,13 +12,39 @@ TOOLS_SCHEMA = [
             "command": {"type": "string"},
             "max_output_chars": {"type": "integer",
                                  "description": "output limit, default 500"}},
-            "required": ["command"]}}}
+            "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "memory_add",
+        "description": "Save a note to your persistent memory. Survives between "
+                       "rounds. Shown to you each round. Limited pool.",
+        "parameters": {"type": "object",
+                       "properties": {"text": {"type": "string"}},
+                       "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "memory_update",
+        "description": "Replace the text of an existing memory note by id.",
+        "parameters": {"type": "object",
+                       "properties": {"id": {"type": "integer"},
+                                      "text": {"type": "string"}},
+                       "required": ["id", "text"]}}},
+    {"type": "function", "function": {
+        "name": "memory_delete",
+        "description": "Delete a memory note by id.",
+        "parameters": {"type": "object",
+                       "properties": {"id": {"type": "integer"}},
+                       "required": ["id"]}}}
 ]
 
 
-def execute_tool(name, args, clock, container, round_n, hard_cap=8000):
+def execute_tool(name, args, clock, container, round_n,
+                 agent="", state_dir="state", hard_cap=8000):
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
+    if name.startswith("memory_"):
+        import memory
+        res = memory.apply(state_dir, agent, name, args)
+        res["_meta"] = meta
+        return res
     if name != "run_bash":
         return {"error": f"unknown tool: {name}", "_meta": meta}
 

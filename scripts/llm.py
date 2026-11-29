@@ -27,7 +27,7 @@ class LLMClient:
             body["tools"] = tools
             body["tool_choice"] = "auto"
 
-        stats = {"tokens": 0, "aborted": False, "ttft_s": None,
+        stats = {"tokens": 0, "reasoning": 0, "aborted": False, "ttft_s": None,
                  "tool_calls": [], "finish": None}
         text = []
         tcalls = []
@@ -66,9 +66,12 @@ class LLMClient:
                     stats["finish"] = choice["finish_reason"]
                 delta = choice.get("delta") or {}
                 piece = delta.get("content") or ""
+                rpiece = delta.get("reasoning_content") or ""
+                if (piece or rpiece or delta.get("tool_calls")) and stats["ttft_s"] is None:
+                    stats["ttft_s"] = time.monotonic() - t0
+                if rpiece:
+                    stats["reasoning"] += 1
                 if piece:
-                    if stats["ttft_s"] is None:
-                        stats["ttft_s"] = time.monotonic() - t0
                     stats["tokens"] += 1          # ~1 token per SSE chunk
                     text.append(piece)
                     if on_piece:
@@ -84,6 +87,8 @@ class LLMClient:
                     fn = frag.get("function") or {}
                     tc["function"]["name"] += fn.get("name") or ""
                     tc["function"]["arguments"] += fn.get("arguments") or ""
+                    if fn.get("name") or fn.get("arguments"):
+                        stats["tokens"] += 1
         finally:
             conn.close()
 

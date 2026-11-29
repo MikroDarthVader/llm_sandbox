@@ -10,9 +10,10 @@
     "scripts/round.py", 
     "scripts/runner.py",
     "scripts/llm.py",
+    "scripts/tools.py",
+    "scripts/memory.py",
     "prompts/base_system.md", 
     "prompts/user_task.md", 
     "prompts/genesis.md",
-    "scripts/tools.py"
   ]
 }

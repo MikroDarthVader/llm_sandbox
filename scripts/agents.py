@@ -78,8 +78,10 @@ class LLMAgent:
         from tools import TOOLS_SCHEMA, execute_tool
 
         llm_cfg = self._cfg["llm"]
+        import memory
+        snapshot = memory.render(memory.load(self._state_dir, self.name))
         messages = [
-            {"role": "system", "content": self._system},
+            {"role": "system", "content": self._system + "\n\n" + snapshot},
             {"role": "user", "content":
                 f"Your name: {self.name}. Round {round_n}.\nTask: {self._task}"},
         ]
@@ -113,7 +115,8 @@ class LLMAgent:
                     except json.JSONDecodeError:
                         args = {}
                     res = execute_tool(tc["function"]["name"], args, clock,
-                                       self._container, round_n)
+                                       self._container, round_n,
+                                       agent=self.name, state_dir=self._state_dir)
                     actions += 1
                     log.tool(self.name, tc["function"]["name"], args, res)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],

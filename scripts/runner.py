@@ -68,7 +68,8 @@ class ConsoleLogger:
 
     def generation(self, name, st):
         ttft = f"{st['ttft_s']:.2f}s" if st["ttft_s"] is not None else "-"
-        print(f"\n      [gen: {st['tokens']} tok, ttft {ttft}"
+        think = f", think {st['reasoning']}" if st.get("reasoning") else ""
+        print(f"\n      [gen: {st['tokens']} tok{think}, ttft {ttft}"
               f"{' , ABORTED' if st['aborted'] else ''}]")
 
     def tool(self, name, tool, args, res):
