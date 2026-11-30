@@ -81,10 +81,14 @@ class LLMAgent:
         llm_cfg = self._cfg["llm"]
         import memory
         snapshot = memory.render(memory.load(self._state_dir, self.name))
+        bc = getattr(self, "broadcast", "")
+        user = f"Your name: {self.name}. Round {round_n}."
+        if bc:
+            user += f"\nMessage from the user: {bc}"
+        user += f"\nTask: {self._task}"
         messages = [
             {"role": "system", "content": self._system + "\n\n" + snapshot},
-            {"role": "user", "content":
-                f"Your name: {self.name}. Round {round_n}.\nTask: {self._task}"},
+            {"role": "user", "content": user},
         ]
         actions = 0
         tokens = 0

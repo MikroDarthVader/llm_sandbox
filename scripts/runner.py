@@ -1,35 +1,81 @@
-"""Entry point: load config, build world, run rounds, print summary."""
+"""Entry point: world persistence, round loop, console+jsonl logging, pause/broadcast."""
 from __future__ import annotations
 
 import json
 import random
+import signal
 import sys
+import time
+from dataclasses import asdict
 from pathlib import Path
 
 from agents import StubAgent
 from core import AgentState, WorldState
 from round import run_round
 
-# Windows consoles default to cp1251/cp866; force UTF-8 and line buffering.
 try:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 except Exception:
     pass
 
+STATE = Path("state")
+_stop = {"flag": False}
 
-class ConsoleLogger:
-    """ASCII only -- survives any terminal codepage."""
+
+def _sigint(sig, frm):
+    if _stop["flag"]:
+        raise KeyboardInterrupt          # second Ctrl+C = hard exit
+    _stop["flag"] = True
+    print("\n[stop requested: finishing current round, then pause]")
+
+
+class Logger:
+    """Console (ASCII) + state/log.jsonl mirror. Full generation texts kept."""
+
+    def __init__(self):
+        STATE.mkdir(exist_ok=True)
+        self._f = open(STATE / "log.jsonl", "a", encoding="utf-8")
+        self._buf = {}
+
+    def _j(self, event, **kw):
+        self._f.write(json.dumps({"t": round(time.time(), 3), "event": event, **kw},
+                                 ensure_ascii=False) + "\n")
+        self._f.flush()
 
     def round_start(self, n, pool, each, order):
         print(f"\n=== ROUND {n} === pool {pool:.2f}s | {len(order)} agents "
               f"| {each:.2f}s each")
         print(f"    order: {' -> '.join(order)}")
+        self._j("round_start", round=n, pool_s=pool, each_s=each, order=order)
 
     def turn_start(self, name, behavior, budget):
         print(f"\n  > {name} ({behavior}) budget {budget:.2f}s")
 
     def action(self, name, i, dt, cut=False):
         print(f"      action {i}: {dt:.2f}s{'  [CUT]' if cut else ''}")
+
+    def piece(self, name, p):
+        print(p, end="", flush=True)
+        self._buf.setdefault(name, []).append(p)
+
+    def generation(self, name, st):
+        ttft = f"{st['ttft_s']:.2f}s" if st["ttft_s"] is not None else "-"
+        think = f", think {st['reasoning']}" if st.get("reasoning") else ""
+        print(f"\n      [gen: {st['tokens']} tok{think}, ttft {ttft}"
+              f"{' , ABORTED' if st['aborted'] else ''}]")
+        self._j("gen", agent=name, text="".join(self._buf.pop(name, [])),
+                tokens=st["tokens"], reasoning=st.get("reasoning", 0),
+                ttft_s=st["ttft_s"], aborted=st["aborted"], finish=st.get("finish"))
+
+    def tool(self, name, tool, args, res):
+        cmd = str(args.get("command", args))[:80]
+        if tool.startswith("memory_"):
+            info = res.get("error") or f"ok usage={res.get('usage_pct')}%"
+            print(f"\n      [tool {tool}: {cmd} -> {info}]")
+        else:
+            out = str(res.get("output", res.get("error", "")))[:80].replace("\n", " ")
+            print(f"\n      [tool {tool}: {cmd} -> exit={res.get('exit_code')} out={out!r}]")
+        self._j("tool", agent=name, tool=tool, args=args, res=res)
 
     def turn_end(self, r):
         tag = "done" if r.ended_by == "done" else r.ended_by.upper()
@@ -38,10 +84,13 @@ class ConsoleLogger:
         if r.note:
             line += f" | {r.note}"
         print(line)
+        self._j("turn", agent=r.agent, budget_s=r.budget_s, elapsed_s=r.elapsed_s,
+                ended_by=r.ended_by, actions=r.actions, note=r.note)
 
     def round_end(self, n, wall, pool, results):
         print(f"\n=== ROUND {n} END === wall {wall:.2f}s of {pool:.2f}s "
               f"| {max(0.0, pool - wall):.2f}s saved")
+        self._j("round_end", round=n, wall_s=wall, pool_s=pool)
 
     def summary(self, reports):
         wall = sum(r.wall_s for r in reports)
@@ -63,27 +112,63 @@ class ConsoleLogger:
                   f"{s['used']:>7.2f}s used | {s['unused']:>7.2f}s unused | "
                   f"{s['timeouts']} timeouts")
 
-    def piece(self, name, p):
-        print(p, end="", flush=True)
 
-    def generation(self, name, st):
-        ttft = f"{st['ttft_s']:.2f}s" if st["ttft_s"] is not None else "-"
-        think = f", think {st['reasoning']}" if st.get("reasoning") else ""
-        print(f"\n      [gen: {st['tokens']} tok{think}, ttft {ttft}"
-              f"{' , ABORTED' if st['aborted'] else ''}]")
+def load_world(cfg):
+    p = STATE / "world.json"
+    if p.is_file():
+        d = json.loads(p.read_text(encoding="utf-8"))
+        w = WorldState(round=d["round"],
+                       agents=[AgentState(**a) for a in d["agents"]])
+        print(f"[resume] world.json found: continuing after round {w.round}")
+        return w
+    return WorldState(round=0, agents=[AgentState(**a) for a in cfg["agents"]])
 
-    def tool(self, name, tool, args, res):
-        cmd = str(args.get("command", args))[:80]
-        out = str(res.get("output", res.get("error", "")))[:80].replace("\n", " ")
-        print(f"\n      [tool {tool}: {cmd} -> exit={res.get('exit_code')} out={out!r}]")
+
+def save_world(w):
+    STATE.mkdir(exist_ok=True)
+    tmp = STATE / "world.json.tmp"
+    tmp.write_text(json.dumps({"round": w.round,
+                               "agents": [asdict(a) for a in w.agents]},
+                              ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(STATE / "world.json")
+
+
+def load_broadcast(round_n):
+    p = STATE / "admin" / "broadcast.json"
+    if p.is_file():
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if d.get("for_round") == round_n:
+            return d.get("text", "")
+    return ""
+
+
+def save_broadcast(text, round_n):
+    p = STATE / "admin" / "broadcast.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"for_round": round_n, "text": text},
+                            ensure_ascii=False), encoding="utf-8")
+
+
+def pause(world):
+    """False = save & quit. Typed text becomes next round's broadcast."""
+    print(f"\n--- pause after round {world.round} (world saved) ---")
+    try:
+        msg = input("broadcast to agents (Enter=continue, 'exit'=quit): ").strip()
+    except EOFError:
+        return True
+    if msg.lower() == "exit":
+        return False
+    if msg:
+        save_broadcast(msg, world.round + 1)
+        print(f"[broadcast saved for round {world.round + 1}]")
+    return True
 
 
 def main():
     cfg = json.loads(Path("cfg.json").read_text(encoding="utf-8"))
-    log = ConsoleLogger()
+    log = Logger()
+    world = load_world(cfg)
 
-    world = WorldState(round=0,
-                       agents=[AgentState(**a) for a in cfg["agents"]])
     if cfg.get("agent_type", "stub") == "llm":
         from llm import LLMClient
         from agents import LLMAgent
@@ -101,13 +186,26 @@ def main():
         stub_rng = random.Random(int(cfg["seed"]))
         agents = [StubAgent(s, stub_rng, cfg["stub"]) for s in world.agents]
 
+    signal.signal(signal.SIGINT, _sigint)
     reports = []
+    total = int(cfg["rounds"])          # TOTAL target rounds for this world
     try:
-        for r in range(1, int(cfg["rounds"]) + 1):
-            world.round = r
+        while world.round < total:
+            world.round += 1
+            bc = load_broadcast(world.round)
+            for a in agents:
+                a.broadcast = bc        # StubAgent ignores it
+            if bc:
+                print(f"[broadcast for round {world.round}: {bc[:80]!r}]")
             reports.append(run_round(world, agents, cfg, log))
+            save_world(world)
+            if _stop["flag"] or cfg.get("pause_each_round", False):
+                _stop["flag"] = False
+                if not pause(world):
+                    break
     except KeyboardInterrupt:
-        print("\n[interrupted]")
+        print("\n[hard stop]")
+        save_world(world)
     if reports:
         log.summary(reports)
 
