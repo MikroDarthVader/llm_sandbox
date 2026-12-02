@@ -164,8 +164,29 @@ def pause(world):
     return True
 
 
-def main():
+def load_cfg() -> dict:
+    """cfg.json мира + машинная часть из setup.json.
+
+    Единственный владелец адреса llama-server — setup.json (его пишет setup.py).
+    cfg.json.llm.host/port остаётся фолбэком для миров, скопированных без setup.json.
+    """
     cfg = json.loads(Path("cfg.json").read_text(encoding="utf-8"))
+    machine_file = Path("setup.json")
+    if machine_file.is_file():
+        try:
+            machine = json.loads(machine_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[warn] setup.json не прочитан ({exc}); беру llm.* из cfg.json")
+            machine = {}
+        llm = cfg.setdefault("llm", {})
+        if machine.get("port"):
+            llm["port"] = int(machine["port"])
+        llm["host"] = "127.0.0.1"
+    return cfg
+
+
+def main():
+    cfg = load_cfg()
     log = Logger()
     world = load_world(cfg)
 

@@ -4,6 +4,7 @@
     "run.py", 
     "manifest.json", 
     "cfg.json", 
+    "setup.json",
     "docker-compose.yml",
     "scripts/core.py", 
     "scripts/agents.py", 

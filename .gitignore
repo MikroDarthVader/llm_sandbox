@@ -1,6 +1,15 @@
 checkpoints/
+worlds/
 __pycache__/
 *.pyc
 kv/
 long.txt
 Modelfile
+
+# машинный кеш сетапа и загруженные артефакты
+setup.json
+setup.json.tmp
+models/
+logs/
+venv/
+llama.cpp/
