@@ -1,6 +1,7 @@
 """Tool execution inside the sandbox container."""
 from __future__ import annotations
 
+import os
 import subprocess
 
 TOOLS_SCHEMA = [
@@ -56,7 +57,8 @@ def execute_tool(name, args, clock, container, round_n,
 
     # `timeout` runs INSIDE the container: kills the process there, not just
     # the local docker CLI. Outer timeout is a safety net for docker itself.
-    wrapped = ["docker", "exec", container,
+    docker = os.environ.get("LLM_SANDBOX_DOCKER", "docker")
+    wrapped = [docker, "exec", container,
                "timeout", "-k", "2", f"{t:.2f}", "bash", "-lc", cmd]
     try:
         p = subprocess.run(wrapped, capture_output=True, timeout=t + 5.0,

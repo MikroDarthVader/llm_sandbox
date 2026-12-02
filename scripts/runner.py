@@ -165,10 +165,10 @@ def pause(world):
 
 
 def load_cfg() -> dict:
-    """cfg.json мира + машинная часть из setup.json.
+    """World cfg.json plus the machine part from setup.json.
 
-    Единственный владелец адреса llama-server — setup.json (его пишет setup.py).
-    cfg.json.llm.host/port остаётся фолбэком для миров, скопированных без setup.json.
+    setup.json is the single owner of the llama-server address (setup.py writes
+    it). cfg.json llm.host/port stays a fallback for worlds copied without it.
     """
     cfg = json.loads(Path("cfg.json").read_text(encoding="utf-8"))
     machine_file = Path("setup.json")
@@ -176,7 +176,7 @@ def load_cfg() -> dict:
         try:
             machine = json.loads(machine_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            print(f"[warn] setup.json не прочитан ({exc}); беру llm.* из cfg.json")
+            print(f"[warn] setup.json unreadable ({exc}); using cfg.json llm.*")
             machine = {}
         llm = cfg.setdefault("llm", {})
         if machine.get("port"):

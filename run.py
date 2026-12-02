@@ -1,6 +1,10 @@
 import argparse, json, os, re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent
+# Absolute path to the docker binary validated by setup.py. A bash wrapper
+# named `docker` without an extension often sits next to docker.exe, and it
+# cannot be executed as a PE binary.
+DOCKER = os.environ.get("LLM_SANDBOX_DOCKER", "docker")
 
 def resolve(arg):
     if arg:
@@ -25,9 +29,10 @@ def main():
     env = os.environ.copy()
     env["CONTAINER_NAME"] = f"sbx-{target.name}"
     env["CONTAINER_IMAGE"] = cfg.get("container", {}).get("image", "ubuntu:22.04")
-    subprocess.run(["docker", "compose", "-f", "docker-compose.yml", "up", "-d"],
+    subprocess.run([DOCKER, "compose", "-f", "docker-compose.yml", "up", "-d"],
                    cwd=target, env=env, check=True)
-    print(f"[run] {target.name} container={env['CONTAINER_NAME']}", flush=True)
+    print(f"[run] {target.name} container={env['CONTAINER_NAME']} docker={DOCKER}",
+          flush=True)
     sys.exit(subprocess.run([sys.executable, str(runner)], cwd=target, env=env).returncode)
 
 if __name__ == "__main__": main()

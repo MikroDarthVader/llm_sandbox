@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""setup.py — поднимает окружение llm_sandbox на Windows + CUDA.
+"""setup.py - bring the llm_sandbox environment up on Windows + CUDA.
 
-Только stdlib: скрипт запускается до того, как появится venv.
-Фазы: python -> docker -> llama -> model -> port -> context -> server -> smoke -> report.
+stdlib only: the script runs before a venv exists.
+Phases: python -> docker -> llama -> model -> port -> context -> server -> smoke -> report.
 
-    python setup.py            интерактивно: скрипт спрашивает всё, чего нет в setup.json
-    python setup.py --check    только диагностика, ноль мутаций и трафика
-    python setup.py --reset    игнорировать setup.json
-    python setup.py --deep     L2-смоук с реальной LLM + sha256 модели
+    python setup.py            interactive: asks for whatever is missing in setup.json
+    python setup.py --check    diagnostics only, no mutations, no traffic
+    python setup.py --reset    ignore setup.json
+    python setup.py --deep     full smoke with the real LLM + model sha256
 
-Важных решений скрипт не принимает: модель, порт, контекст и любые закачки
-всегда подтверждает человек. Тихий режим (--yes) убран намеренно.
+The script never makes important decisions: model, port, context and every
+download are confirmed by a human. There is deliberately no --yes.
 """
 from __future__ import annotations
 
@@ -44,17 +44,18 @@ TOOLS_DIR = REPO_ROOT / "llama.cpp"
 SETUP_LOG = LOGS_DIR / "setup.log"
 LLAMA_LOG = LOGS_DIR / "llama-server.log"
 
-CACHE_VERSION = 3    # 2 -> 3: в кеше мог остаться автовыбор модели, сбрасываем
+CACHE_VERSION = 3    # 2 -> 3: the old cache could hold an auto-selected model
 MIN_PYTHON = (3, 10)
-MIN_CTX = 4096                      # меньше — модель не имеет смысла
+MIN_CTX = 4096                      # below this a model is pointless
 DEFAULT_CTX = 131072
-BUFFER_MIB = 1280                   # CUDA-графы + запас (замеры: +817 MiB сверх проекции)
+BUFFER_MIB = 1280                   # CUDA graphs + headroom (+817 MiB measured)
 IMAGE = "ubuntu:22.04"
+LLAMA_HOST = "127.0.0.1"
 PORT_CANDIDATES = (8090, 8080, 8091, 8181, 18090)
 
 GH_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-# Зеркала, проксирующие и api.github.com, и releases/download. Порядок — по
-# результатам замера: v4.gh-proxy.org ответил 200 и на API, и на zip.
+# Mirrors proxy both api.github.com and releases/download. v4 answered 200 for
+# both in the measurements.
 GH_MIRRORS = (
     "https://v4.gh-proxy.org/",
     "https://gh-proxy.com/",
@@ -63,7 +64,7 @@ GH_MIRRORS = (
     "https://gh.llkk.cc/",
     "https://gh.ddlc.top/",
 )
-PINNED_LLAMA_TAG = "b7075"          # если api.github.com недоступен
+PINNED_LLAMA_TAG = "b7075"          # used when api.github.com is unavailable
 LLAMA_CUDA_PREF = ("12.4", "12.6", "12.8", "12", "13.0")
 
 UA = "llm_sandbox-setup/1.0"
@@ -73,6 +74,7 @@ _PHASE_STATUS: dict[str, str] = {}
 _WARNINGS: list[str] = []
 _SSL_FALLBACK_USED = False
 _ASK_TRIES = 3
+_MODEL_REQUEST = ""                 # --model NAME (not a path) to search on HF
 
 
 # --------------------------------------------------------------------------- #
@@ -103,11 +105,7 @@ def warn(msg: str) -> None:
 
 
 def ask(prompt: str, default: str | None = None) -> str:
-    """Пустой ввод = default. Без default ответ обязателен: тихий режим убран.
-
-    Скрипт не принимает важных решений сам — только проверяет то, что прочитал
-    в setup.json; всё остальное спрашивает.
-    """
+    """Empty input takes the default; without one the answer is required."""
     shown = f" [{default}]" if default is not None else ""
     for _ in range(_ASK_TRIES):
         try:
@@ -119,17 +117,17 @@ def ask(prompt: str, default: str | None = None) -> str:
             return answer
         if default is not None:
             return default
-        log("ответ обязателен — скрипт не выбирает за тебя", "WARN")
-    log("три пустых ответа подряд — фаза прерывается", "ERROR")
+        log("an answer is required - the script does not choose for you", "WARN")
+    log("three empty answers in a row - phase aborted", "ERROR")
     return ""
 
 
 def ask_choice(prompt: str, default: str, choices: tuple[str, ...]) -> str:
     for _ in range(_ASK_TRIES):
-        ans = ask(prompt, default).strip().lower()
-        if ans in choices:
-            return ans
-        log(f"ожидалось одно из {choices}", "WARN")
+        answer = ask(prompt, default).strip().lower()
+        if answer in choices:
+            return answer
+        log(f"expected one of {choices}", "WARN")
     return default
 
 
@@ -138,8 +136,8 @@ def run(cmd: list[str], timeout: float = 30, *, input_text: str | None = None,
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False, input=input_text, cwd=str(cwd) if cwd else None,
-            env=env,
+            timeout=timeout, check=False, input=input_text,
+            cwd=str(cwd) if cwd else None, env=env,
         )
         return proc.returncode, ((proc.stdout or "") + (proc.stderr or "")).strip()
     except subprocess.TimeoutExpired:
@@ -147,12 +145,12 @@ def run(cmd: list[str], timeout: float = 30, *, input_text: str | None = None,
         return 124, "timeout"
     except FileNotFoundError as exc:
         return 127, f"not found: {exc}"
-    except OSError as exc:                         # WinError 193 и прочее
+    except OSError as exc:                        # WinError 193 and friends
         return 127, f"{type(exc).__name__}: {exc}"
 
 
 def which_exe(name: str) -> str | None:
-    """shutil.which с приоритетом .exe: Docker кладёт рядом bash-обёртку docker."""
+    """shutil.which with .exe priority: Docker ships a bash wrapper next to the exe."""
     if sys.platform == "win32":
         exe = shutil.which(f"{name}.exe")
         if exe:
@@ -164,7 +162,7 @@ def which_exe(name: str) -> str | None:
 
 
 def normalize_path(raw: str) -> Path | None:
-    """MSYS /c/Users/... -> C:/Users/..., ~, кавычки, относительный путь от репо."""
+    """MSYS /c/Users/... -> C:/Users/..., ~, quotes, path relative to the repo."""
     if not raw:
         return None
     text = raw.strip().strip('"').strip("'")
@@ -187,7 +185,7 @@ def stamp(path: str) -> str:
 
 
 def ram_total_mib() -> int:
-    """GlobalMemoryStatusEx: wmic в свежих Win11 удалён, WMI режет песочница."""
+    """GlobalMemoryStatusEx: wmic is gone on recent Win11, WMI is blocked in a sandbox."""
     if sys.platform != "win32":
         try:
             return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // MIB
@@ -198,8 +196,10 @@ def ram_total_mib() -> int:
         _fields_ = [
             ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
             ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
             ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
         ]
 
@@ -214,22 +214,22 @@ def ram_total_mib() -> int:
 
 
 class Cache:
-    """setup.json — машинный кеш. Атомарная запись после каждой фазы."""
+    """setup.json - the machine cache. Written atomically after every phase."""
 
     def __init__(self, path: Path, reset: bool = False):
         self.path = path
         self.data: dict = {}
         if reset:
-            log("кеш сброшен (--reset), файл перезапишется")
+            log("cache reset (--reset), the file will be rewritten")
             return
         if path.exists():
             try:
                 self.data = json.loads(path.read_text(encoding="utf-8"))
                 if self.data.get("_version") != CACHE_VERSION:
-                    log("версия кеша не совпала — начинаю с пустого", "WARN")
+                    log("cache version mismatch - starting empty", "WARN")
                     self.data = {}
             except (OSError, json.JSONDecodeError) as exc:
-                log(f"кеш не прочитан ({exc}), начинаю с пустого", "WARN")
+                log(f"cache unreadable ({exc}), starting empty", "WARN")
 
     def get(self, key, default=None):
         return self.data.get(key, default)
@@ -245,7 +245,8 @@ class Cache:
         self.data["_version"] = CACHE_VERSION
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
         os.replace(tmp, self.path)
 
 
@@ -261,14 +262,14 @@ def _unverified_ctx() -> ssl.SSLContext:
     global _SSL_FALLBACK_USED
     if not _SSL_FALLBACK_USED:
         _SSL_FALLBACK_USED = True
-        warn("TLS-цепочка не проверяется (сервер не прислал промежуточный сертификат "
-             "или его режет провайдер); качаю без верификации, целостность проверяю "
-             "структурно (zip/GGUF) и sha256")
+        warn("TLS chain is not verified (the server omitted an intermediate "
+             "certificate or the provider intercepts it); downloading without "
+             "verification, integrity is checked structurally (zip/GGUF) and by sha256")
     return ssl._create_unverified_context()        # noqa: SLF001
 
 
 def url_candidates(url: str) -> list[str]:
-    """Прямой адрес, затем зеркала (для github.com *)."""
+    """The direct URL, then mirrors (for github.com only)."""
     if "://github.com/" not in url and "://api.github.com/" not in url:
         return [url]
     return [url, *(mirror + url for mirror in GH_MIRRORS)]
@@ -276,31 +277,40 @@ def url_candidates(url: str) -> list[str]:
 
 def http_bytes(url: str, *, timeout: float = 60, first: int | None = None,
                progress: bool = False) -> bytes:
-    """GET с перебором: кандидат x (проверенный TLS, при ошибке — непроверенный)."""
+    """GET with fallbacks: candidate x (verified TLS, then unverified on cert errors)."""
     errors: list[str] = []
     for cand in url_candidates(url):
         for ctx_factory in (_verified_ctx, _unverified_ctx):
             try:
                 req = urllib.request.Request(cand, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=timeout, context=ctx_factory()) as resp:
+                with urllib.request.urlopen(req, timeout=timeout,
+                                            context=ctx_factory()) as resp:
                     if first is not None:
                         return resp.read(first)
                     return _read_with_progress(resp, progress)
             except ssl.SSLCertVerificationError as exc:
                 errors.append(f"{cand}: cert ({str(exc)[:60]})")
-                continue                            # пробуем непроверенный контекст
+                continue
             except Exception as exc:                # noqa: BLE001
                 errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:60]})")
-                break                               # следующий кандидат
-    raise RuntimeError("; ".join(errors[-4:]) or "нет кандидатов")
+                break
+    raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
+
+
+def _progress_tail(got: int, total: int, speed: float) -> str:
+    """One progress line for both the in-memory and the on-disk download."""
+    if total:
+        return (f"{got // MIB}/{total // MIB} MiB "
+                f"({100 * got / total:5.1f}%) {speed:5.1f} MiB/s")
+    return f"{got // MIB} MiB {speed:5.1f} MiB/s"
 
 
 def download_to(url: str, dest: Path, *, timeout: float = 900,
                 progress: bool = True) -> int:
-    """Качает в файл с докачкой через Range. Возвращает итоговый размер.
+    """Download to a file with Range resume. Returns the final size.
 
-    Прерванный файл остаётся на диске: следующий запуск продолжит с того же места,
-    а не начнёт заново — на медленном канале это важно.
+    An interrupted file stays on disk: the next run continues from where it
+    stopped instead of starting over.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
@@ -310,7 +320,7 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
             headers = {"User-Agent": UA}
             if have:
                 headers["Range"] = f"bytes={have}-"
-                log(f"докачиваю с {have // MIB} MiB: {dest.name}")
+                log(f"resuming at {have // MIB} MiB: {dest.name}")
             try:
                 req = urllib.request.Request(cand, headers=headers)
                 with urllib.request.urlopen(req, timeout=timeout,
@@ -331,12 +341,8 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
                             if progress and sys.stdout.isatty():
                                 speed = (got - have) / MIB / max(
                                     0.001, time.monotonic() - started)
-                                tail = f"{got // MIB} MiB {speed:5.1f} MiB/s"
-                                if total:
-                                    tail = (f"{got // MIB}/{total // MIB} MiB "
-                                            f"({100 * got / total:4.1f}%) "
-                                            f"{speed:5.1f} MiB/s")
-                                sys.stdout.write(f"\r    {tail}")
+                                sys.stdout.write(
+                                    f"\r    {_progress_tail(got, total, speed)}")
                                 sys.stdout.flush()
                     if progress and sys.stdout.isatty():
                         sys.stdout.write("\n")
@@ -348,7 +354,7 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
             except Exception as exc:                # noqa: BLE001
                 errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:70]})")
                 break
-    raise RuntimeError("; ".join(errors[-4:]) or "нет кандидатов")
+    raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
 
 
 def _read_with_progress(resp, progress: bool) -> bytes:
@@ -364,11 +370,7 @@ def _read_with_progress(resp, progress: bool) -> bytes:
         got += len(chunk)
         if progress:
             speed = got / MIB / max(0.001, time.monotonic() - started)
-            tail = f"{got // MIB} MiB {speed:5.1f} MiB/s"
-            if total:
-                tail = (f"{got // MIB}/{total // MIB} MiB "
-                        f"({100 * got / total:5.1f}%) {speed:5.1f} MiB/s")
-            sys.stdout.write(f"\r    {tail}")
+            sys.stdout.write(f"\r    {_progress_tail(got, total, speed)}")
             sys.stdout.flush()
     if progress:
         sys.stdout.write("\n")
@@ -457,11 +459,7 @@ def _gguf_value(fh, vtype: int):
 
 
 def _gguf_done(kv: dict) -> bool:
-    """Хватает ли уже прочитанного, чтобы посчитать KV.
-
-    Требуем не только архитектуру с контекстом, но и параметры внимания —
-    иначе контекст посчитать нечем (для qwen35 порядок ключей другой).
-    """
+    """Enough metadata to compute KV: architecture, layers and attention dims."""
     arch = kv.get("general.architecture")
     if not arch:
         return False
@@ -475,12 +473,9 @@ def _gguf_done(kv: dict) -> bool:
     return has_heads and has_dims
 
 
-def _gguf_parse(fh, max_pairs: int = 4096, stop_early: bool = False) -> tuple[dict, int] | None:
-    """Читает KV-пары. stop_early=True — для Range-чтения: остановиться на внимании.
-
-    Без stop_early дочитываем метаданные до конца (это только seek'и), чтобы
-    честно увидеть tokenizer.chat_template.
-    """
+def _gguf_parse(fh, max_pairs: int = 4096,
+                stop_early: bool = False) -> tuple[dict, int] | None:
+    """Read KV pairs. stop_early=True is for Range reads: stop at attention."""
     if fh.read(4) != b"GGUF":
         return None
     version = struct.unpack("<I", fh.read(4))[0]
@@ -495,7 +490,6 @@ def _gguf_parse(fh, max_pairs: int = 4096, stop_early: bool = False) -> tuple[di
             interesting = (
                 key in GGUF_WANTED
                 or (arch and key.startswith(f"{arch}."))
-                # arch ещё неизвестен — хватаем блоки архитектуры вслепую
                 or (not arch and ".context_length" in key)
             )
             if key == "tokenizer.chat_template":
@@ -508,7 +502,7 @@ def _gguf_parse(fh, max_pairs: int = 4096, stop_early: bool = False) -> tuple[di
             if stop_early and _gguf_done(kv):
                 break
     except (ValueError, struct.error, OSError):
-        pass                                        # обрезанные данные — отдаём что есть
+        pass                                        # truncated data: return what we have
     return kv, version
 
 
@@ -568,7 +562,7 @@ def gguf_file_ok(path: Path) -> bool:
 # --------------------------------------------------------------------------- #
 
 def ollama_models() -> list[dict]:
-    """Модели из ~/.ollama: манифест даёт точный блоб слоя image.model."""
+    """Models from ~/.ollama: the manifest points at the exact model blob."""
     root = Path.home() / ".ollama" / "models"
     found: list[dict] = []
     manifest_dir = root / "manifests"
@@ -610,7 +604,7 @@ def ollama_models() -> list[dict]:
 
 
 def local_models() -> list[dict]:
-    """Локальный индекс: ./models, ollama. Скачивать то, что уже есть, нельзя."""
+    """Local index: ./models and ollama. Nothing local is downloaded again."""
     found: list[dict] = []
     if MODELS_DIR.is_dir():
         for path in sorted(MODELS_DIR.rglob("*.gguf")):
@@ -634,7 +628,7 @@ _GPU_TOTAL: int | None = None
 
 
 def gpu_free_mib() -> int:
-    """Свободная VRAM. nvidia-smi зовём один раз за запуск (~1s)."""
+    """Free VRAM. nvidia-smi is called once per run (~1s)."""
     global _GPU_FREE
     if _GPU_FREE is None:
         _GPU_FREE = _gpu_free_uncached()
@@ -642,7 +636,7 @@ def gpu_free_mib() -> int:
 
 
 def gpu_total_mib() -> int:
-    """Полный объём VRAM карты (не то, что свободно прямо сейчас)."""
+    """Total VRAM of the card (not what is free right now)."""
     global _GPU_TOTAL
     if _GPU_TOTAL is None:
         _GPU_TOTAL = _gpu_total_uncached()
@@ -650,7 +644,7 @@ def gpu_total_mib() -> int:
 
 
 def gpu_usage_mib() -> tuple[int, int]:
-    """(свободно, всего) одним вызовом nvidia-smi."""
+    """(free, total) in one nvidia-smi call."""
     if not which_exe("nvidia-smi"):
         return 0, 0
     rc, out = run(["nvidia-smi", "--query-gpu=memory.total,memory.free",
@@ -676,23 +670,23 @@ def _gpu_total_uncached() -> int:
 def gpu_name() -> str:
     if not which_exe("nvidia-smi"):
         return ""
-    rc, out = run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], timeout=15)
+    rc, out = run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                  timeout=15)
     return out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
 
 
 def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
-    """(байт на токен, постоянная надбавка MiB, доверяем ли расчёту).
+    """(bytes per token, constant MiB overhead, whether the math is exact).
 
-    Доверяем только gemma4: для неё есть замеры из diff01.md §4.2. Гибридные
-    архитектуры (sliding window, linear attention) честно не оцениваем.
+    Exact only for gemma4: measured in diff01.md. Hybrid attention (sliding
+    window, linear attention) is not estimated at all.
     """
     arch = (meta.get("arch") or "").lower()
     if arch.startswith("gemma4"):
-        # 4 глобальных слоя по 16 КиБ/токен; SWA-слои дают фиксированные
-        # 40 MiB независимо от длины контекста.
+        # 4 global layers at 16 KiB/token; SWA layers add a fixed 40 MiB.
         return 16 * 1024.0, 40.0, True
     if meta.get("full_attention_interval") or meta.get("sliding_window"):
-        return 0.0, 0.0, False          # гибридное внимание: формула не работает
+        return 0.0, 0.0, False          # hybrid attention: the formula does not hold
     blocks = meta.get("block_count")
     heads = meta.get("head_count_kv") or meta.get("head_count")
     klen = meta.get("key_length")
@@ -705,7 +699,7 @@ def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
         if not embed or not head_count:
             return 0.0, 0.0, False
         klen = vlen = embed / head_count
-    # K и V, fp16, на каждом слое с KV-головами.
+    # K and V, fp16, on every layer with KV heads.
     return 2.0 * blocks * heads * (klen + vlen) * 2.0, 0.0, False
 
 
@@ -717,12 +711,12 @@ def plan_context(meta: dict, weights_mib: int, free_mib: int,
             "free_mib": free_mib, "buffer_mib": buffer_mib, "ctx_max": 0,
             "ctx_train": meta.get("ctx_train"), "reason": ""}
     if per_token <= 0:
-        plan["reason"] = "KV не оценить: гибридное внимание или нет нужных полей в GGUF"
+        plan["reason"] = "KV not estimable: hybrid attention or missing GGUF fields"
         return plan
     room_mib = free_mib - weights_mib - buffer_mib - overhead_mib
     if room_mib <= 0:
-        plan["reason"] = (f"веса {weights_mib} MiB + буферы {buffer_mib} MiB + "
-                          f"надбавка {overhead_mib:.0f} MiB не влезают в {free_mib} MiB")
+        plan["reason"] = (f"weights {weights_mib} MiB + buffers {buffer_mib} MiB + "
+                          f"overhead {overhead_mib:.0f} MiB do not fit in {free_mib} MiB")
         return plan
     max_tokens = int(room_mib * MIB // per_token)
     ctx = min(int(meta.get("ctx_train") or DEFAULT_CTX), max_tokens)
@@ -731,31 +725,21 @@ def plan_context(meta: dict, weights_mib: int, free_mib: int,
     return plan
 
 
-def fitted_buffer(free_mib: int) -> int:
-    """Какой резерв на CUDA-графы и буферы заложить.
-
-    В diff01.md замерен рост +817 MiB сверх проекции; 1024 — та же цифра с
-    округлением вверх. Меньше закладывать нельзя: это и был источник OOM
-    в первых прогонах, аэкономить 256 MiB контекстом — плохая сделка.
-    """
-    return BUFFER_MIB
-
-
 def fits_weights(meta: dict, weights_mib: int, free_mib: int) -> bool:
-    """Жёсткий гейт: влезают ли веса и буферы, без учёта KV."""
+    """Hard gate: do weights and buffers fit, ignoring KV."""
     _, overhead_mib, _ = kv_bytes_per_token(meta)
     return weights_mib + BUFFER_MIB + overhead_mib <= free_mib
 
 
 # --------------------------------------------------------------------------- #
-# Ports (winnat/Hyper-V) и процессы
+# Ports (winnat/Hyper-V) and processes
 # --------------------------------------------------------------------------- #
 
 _EXCLUDED_CACHE: list[tuple[int, int]] | None = None
 
 
 def excluded_port_ranges() -> list[tuple[int, int]]:
-    """Диапазоны Hyper-V/winnat. netsh зовём один раз за запуск."""
+    """Hyper-V/winnat ranges. netsh is called once per run."""
     global _EXCLUDED_CACHE
     if _EXCLUDED_CACHE is not None:
         return _EXCLUDED_CACHE
@@ -767,7 +751,6 @@ def excluded_port_ranges() -> list[tuple[int, int]]:
     ranges: list[tuple[int, int]] = []
     if rc == 0:
         for line in out.splitlines():
-            # строки бывают с пометкой "*" в конце — её игнорируем
             match = re.match(r"\s*(\d{2,5})\s+(\d{2,5})\b", line)
             if match:
                 ranges.append((int(match.group(1)), int(match.group(2))))
@@ -777,23 +760,24 @@ def excluded_port_ranges() -> list[tuple[int, int]]:
 
 def port_state(port: int) -> tuple[bool, str]:
     if not (1024 <= port <= 65535):
-        return False, "порт вне диапазона 1024..65535"
+        return False, "port outside 1024..65535"
     for start, end in excluded_port_ranges():
         if start <= port <= end:
-            return False, (f"порт {port} зарезервирован Hyper-V/winnat "
-                           f"({start}-{end}); winnat останавливать нельзя — ломает NAT Docker")
+            return False, (f"port {port} is reserved by Hyper-V/winnat "
+                           f"({start}-{end}); stopping winnat breaks Docker NAT")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.bind(("127.0.0.1", port))
     except OSError as exc:
-        return False, f"порт {port} занят: {exc}"
+        return False, f"port {port} is busy: {exc}"
     finally:
         sock.close()
-    return True, "свободен"
+    return True, "free"
 
 
 def proc_image(pid: int) -> str:
-    rc, out = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], timeout=10)
+    rc, out = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                  timeout=10)
     if rc != 0 or not out:
         return ""
     first = out.splitlines()[0]
@@ -830,8 +814,9 @@ def kill_pid(pid: int) -> bool:
 # --------------------------------------------------------------------------- #
 
 def _python_ok(exe: str) -> tuple[bool, str]:
-    if sys.platform == "win32" and Path(exe).exists() and Path(exe).suffix.lower() != ".exe":
-        return False, f"не PE-бинарник: {exe}"
+    if sys.platform == "win32" and Path(exe).exists() \
+            and Path(exe).suffix.lower() != ".exe":
+        return False, f"not a PE binary: {exe}"
     rc, out = run([exe, "-c",
                    "import sys; print('.'.join(map(str, sys.version_info[:3])));"
                    "print(sys.executable)"], timeout=15)
@@ -839,13 +824,13 @@ def _python_ok(exe: str) -> tuple[bool, str]:
         return False, f"exit {rc}: {out[:160]}"
     lines = out.strip().splitlines()
     if len(lines) < 2:
-        return False, f"неожиданный вывод: {out[:160]}"
+        return False, f"unexpected output: {out[:160]}"
     try:
         major, minor = (int(x) for x in lines[0].split(".")[:2])
     except ValueError:
-        return False, f"не разобрал версию: {lines[0]}"
+        return False, f"cannot parse version: {lines[0]}"
     if (major, minor) < MIN_PYTHON:
-        return False, f"версия {lines[0]} < {MIN_PYTHON[0]}.{MIN_PYTHON[1]}"
+        return False, f"version {lines[0]} < {MIN_PYTHON[0]}.{MIN_PYTHON[1]}"
     return True, lines[1].strip()
 
 
@@ -870,27 +855,47 @@ def find_python() -> str | None:
     return None
 
 
-def install_python() -> str | None:
+def winget_install(package: str, *, timeout: float = 900,
+                   scope: str | None = None) -> bool:
+    """Install a winget package. Windows may ask for UAC - cannot be bypassed."""
     if not which_exe("winget"):
-        return None
-    log("ставлю Python 3.12 через winget")
-    rc, out = run(["winget", "install", "Python.Python.3.12", "--scope", "user",
-                   "--silent", "--accept-package-agreements",
-                   "--accept-source-agreements"], timeout=900)
+        warn("winget not found")
+        return False
+    cmd = ["winget", "install", package, "--silent",
+           "--accept-package-agreements", "--accept-source-agreements"]
+    if scope:
+        cmd += ["--scope", scope]
+    log(f"installing {package} via winget (Windows may ask for admin rights)")
+    rc, out = run(cmd, timeout=timeout)
     if rc != 0:
-        log(f"winget вернул {rc}: {out[:300]}", "ERROR")
+        log(f"winget returned {rc}: {out[:300]}", "ERROR")
+        return False
+    return True
+
+
+def install_python() -> str | None:
+    if not winget_install("Python.Python.3.12", scope="user"):
         return None
     return find_python()
 
 
-def ensure_requirements(venv_python: Path) -> None:
+def requirements_text() -> str:
+    """requirements.txt contents (empty string = no dependencies)."""
     req = REPO_ROOT / "requirements.txt"
-    if not req.is_file() or not req.read_text(encoding="utf-8").strip():
+    try:
+        return req.read_text(encoding="utf-8").strip() if req.is_file() else ""
+    except OSError:
+        return ""
+
+
+def ensure_requirements(venv_python: Path) -> None:
+    if not requirements_text():
         return
     pip = venv_python.with_name("pip.exe") if sys.platform == "win32" \
         else venv_python.with_name("pip")
-    log("ставлю requirements.txt в venv")
-    rc, out = run([str(pip), "install", "-r", str(req)], timeout=900)
+    log("installing requirements.txt into the venv")
+    rc, out = run([str(pip), "install", "-r", str(REPO_ROOT / "requirements.txt")],
+                  timeout=900)
     if rc != 0:
         raise RuntimeError(f"pip install failed: {out[:400]}")
 
@@ -899,13 +904,63 @@ def venv_python_path() -> Path:
     return VENV_DIR / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 
+def system_python(cache: Cache) -> str:
+    """The validated system interpreter: the cache value or the one running setup."""
+    python = cache.get("python")
+    return python if python and Path(python).exists() else sys.executable
+
+
+def world_python(cache: Cache) -> str:
+    """The interpreter that runs a world: the venv if usable, else system python.
+
+    A venv inside a Low-labelled directory runs as Low and can neither write
+    worlds nor reach Docker; such a venv is marked venv_unusable.
+    """
+    venv = cache.get("venv")
+    if cache.get("venv_unusable") or not venv:
+        return system_python(cache)
+    return str(venv)
+
+
+def _probe_writable(worlds: Path, python: str, tag: str) -> str:
+    """Try to create and remove a directory with the given interpreter."""
+    probe = worlds / f".{tag}_probe_{os.getpid()}"
+    rc, out = run([python, "-c",
+                   "import os,sys; os.mkdir(sys.argv[1]); os.rmdir(sys.argv[1])",
+                   str(probe)], timeout=30)
+    return "" if rc == 0 else (out[:120] or f"rc={rc}")
+
+
+def _worlds_dir_problem() -> str:
+    """Can setup itself write where the worlds live? Empty string = yes."""
+    worlds = REPO_ROOT / "checkpoints"
+    try:
+        worlds.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"setup cannot write to {worlds}: {exc}"
+    problem = _probe_writable(worlds, sys.executable, "setup")
+    return f"setup cannot write to {worlds}: {problem}" if problem else ""
+
+
+def _venv_worlds_problem(venv_python: Path) -> str:
+    """Why this venv cannot run worlds. Empty string = it can.
+
+    Windows creates a process with integrity min(user, file). A venv created
+    inside a Low-labelled directory inherits the label, so its python runs as
+    Low and cannot write to normal directories (WinError 5) or reach Docker.
+    """
+    worlds = REPO_ROOT / "checkpoints"
+    problem = _probe_writable(worlds, str(venv_python), "venv")
+    return f"venv cannot write to {worlds} ({problem})" if problem else ""
+
+
 def phase_python(cache: Cache, args) -> str:
     status = "ok"
     python = cache.get("python")
     if python and Path(python).exists():
         ok, info = _python_ok(python)
         if not ok:
-            log(f"кешированный python не годится: {info}", "WARN")
+            log(f"cached python is unusable: {info}", "WARN")
             cache.drop("python")
             python = None
         else:
@@ -915,12 +970,12 @@ def phase_python(cache: Cache, args) -> str:
         found = info if ok else find_python()
         if not found:
             if args.check:
-                log("python 3.10+ не найден", "ERROR")
+                log("python 3.10+ not found", "ERROR")
                 return "fail"
             found = install_python()
             if not found:
-                log("python не установлен. Поставь с python.org (галочка Add to PATH), "
-                    "потом запусти setup заново", "ERROR")
+                log("python is not installed. Install it from python.org "
+                    "(tick Add to PATH) and run setup again", "ERROR")
                 return "fail"
             status = "fixed"
         python = found
@@ -931,25 +986,63 @@ def phase_python(cache: Cache, args) -> str:
     if venv_python.exists():
         ok, info = _python_ok(str(venv_python))
         if ok:
-            cache.set("venv", info)
-            if not args.check:
-                ensure_requirements(venv_python)
-            log(f"venv: {info}")
-            return status
-        log("venv сломан — пересоздам", "WARN")
+            dir_problem = "" if args.check else _worlds_dir_problem()
+            if dir_problem:
+                log(dir_problem, "ERROR")
+                return "fail"
+            problem = "" if args.check else _venv_worlds_problem(venv_python)
+            if problem and not cache.get("venv_unusable"):
+                warn(f"{problem}; recreating the venv")
+                shutil.rmtree(VENV_DIR, ignore_errors=True)
+            else:
+                if problem:
+                    log("venv has reduced integrity - worlds run on system python")
+                    cache.set("venv_unusable", problem[:200])
+                else:
+                    cache.drop("venv_unusable")
+                cache.set("venv", info)
+                if not args.check:
+                    ensure_requirements(venv_python)
+                log(f"venv: {info}")
+                return status
+        else:
+            log("venv is broken - recreating", "WARN")
+            shutil.rmtree(VENV_DIR, ignore_errors=True)
     if args.check:
-        log("venv отсутствует (в обычном режиме будет создан)", "WARN")
+        log("venv is missing (it will be created in a normal run)", "WARN")
         return "fail"
 
-    log(f"создаю venv: {VENV_DIR}")
+    log(f"creating venv: {VENV_DIR}")
     rc, out = run([python, "-m", "venv", str(VENV_DIR)], timeout=300)
-    if rc != 0 or not venv_python.exists():
-        log(f"venv не создан: {out[:300]}", "ERROR")
+    if not venv_python.exists():
+        log(f"venv not created: {out[:300]}", "ERROR")
         return "fail"
+    if rc != 0:
+        # ensurepip can fail (broken TEMP permissions, trimmed python build).
+        # The project is stdlib-only: pip is only needed for requirements.txt.
+        if requirements_text():
+            log(f"venv without pip, but requirements.txt is not empty: {out[:200]}",
+                "ERROR")
+            return "fail"
+        warn(f"venv created without pip (ensurepip: {out[:120]}); requirements.txt "
+             "is empty - this does not block the project")
     ok, info = _python_ok(str(venv_python))
     if not ok:
-        log(f"venv python негоден: {info}", "ERROR")
+        log(f"venv python is unusable: {info}", "ERROR")
         return "fail"
+    dir_problem = _worlds_dir_problem()
+    if dir_problem:
+        log(dir_problem, "ERROR")
+        return "fail"
+    problem = _venv_worlds_problem(venv_python)
+    if problem:
+        warn(f"{problem}; worlds will run on system python ({sys.executable}). "
+             "Most likely the repository directory is Low-labelled (the sandbox "
+             "does this): everything inside inherits the label and runs with "
+             "reduced integrity. The venv stays for pip")
+        cache.set("venv_unusable", problem[:200])
+    else:
+        cache.drop("venv_unusable")
     cache.set("venv", info)
     ensure_requirements(venv_python)
     return "fixed"
@@ -967,16 +1060,44 @@ def find_docker() -> str | None:
     return str(typical) if typical.is_file() else None
 
 
-def docker_alive(docker: str) -> bool:
-    """Живой демон. Важно: `docker info --format` возвращает 0 даже при обрыве,
-    а `docker version --format {{.Server.Version}}` — 1. Проверено."""
+def docker_exe(cache: Cache) -> str:
+    """The docker binary setup validated. Every consumer goes through this."""
+    return cache.get("docker") or "docker"
+
+
+def install_docker_desktop() -> str | None:
+    """Install Docker Desktop via winget. Windows asks for UAC - cannot be bypassed."""
+    answer = ask_choice("Docker Desktop not found. Install it via winget? (y/n)", "y",
+                        ("y", "n"))
+    if answer != "y":
+        return None
+    if not winget_install("Docker.DockerDesktop", timeout=1800):
+        return None
+    exe = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
+    return str(exe) if exe.is_file() else find_docker()
+
+
+def docker_state(docker: str) -> tuple[str, str]:
+    """up | denied | down - and why exactly.
+
+    `docker info --format` returns 0 even on a broken connection, while
+    `docker version --format {{.Server.Version}}` returns 1. "permission
+    denied" on the named pipe means "the pipe is not reachable", not "the
+    daemon is not running": different diagnoses, different fixes.
+    """
     if sys.platform == "win32" and Path(docker).suffix.lower() != ".exe":
-        log(f"отказываюсь запускать не-exe: {docker}", "WARN")
-        return False
+        return "down", f"refusing to run a non-exe: {docker}"
     rc, out = run([docker, "version", "--format", "{{.Server.Version}}"], timeout=25)
-    if rc != 0:
-        return False
-    return bool(out.strip()) and "error during connect" not in out.lower()
+    if rc == 0 and out.strip() and "error during connect" not in out.lower():
+        return "up", out.strip()
+    lowered = out.lower()
+    if "permission denied" in lowered or "access is denied" in lowered:
+        return "denied", out.strip()
+    return "down", out.strip()
+
+
+def docker_alive(docker: str) -> bool:
+    return docker_state(docker)[0] == "up"
 
 
 def start_docker_desktop(cache: Cache, args) -> bool:
@@ -985,29 +1106,33 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         typical = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
         desktop = str(typical) if typical.is_file() else ""
         if not desktop:
-            desktop = ask("Путь к Docker Desktop.exe", "") or ""
+            desktop = ask("Path to Docker Desktop.exe", "") or ""
             path = normalize_path(desktop)
             desktop = str(path) if path else ""
         if not desktop:
             return False
         cache.set("docker_desktop", desktop)
-    log(f"запускаю Docker Desktop: {desktop}")
+    log(f"starting Docker Desktop: {desktop}")
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0
     try:
         subprocess.Popen([desktop], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                         creationflags=flags)
     except OSError as exc:
-        log(f"запуск не удался: {exc}", "ERROR")
+        log(f"start failed: {exc}", "ERROR")
         return False
     docker = cache.get("docker")
     for i in range(24):
         time.sleep(5)
         if docker_alive(docker):
-            log(f"демон поднялся за {(i + 1) * 5}s")
+            log(f"daemon is up after {(i + 1) * 5}s")
             return True
-        sys.stdout.write(f"\r    жду демон… {(i + 1) * 5}s")
+        sys.stdout.write(f"\r    waiting for the daemon... {(i + 1) * 5}s")
         sys.stdout.flush()
     sys.stdout.write("\n")
-    log("демон не поднялся за 120s", "ERROR")
+    log("daemon did not come up within 120s", "ERROR")
+    log("start Docker Desktop manually from the Start menu: accept the admin "
+        "prompt or the WSL update if it appears, then rerun setup", "ERROR")
     return False
 
 
@@ -1016,26 +1141,41 @@ def phase_docker(cache: Cache, args) -> str:
     docker = cache.get("docker")
     if not (docker and Path(docker).exists() and Path(docker).suffix.lower() == ".exe"):
         if docker:
-            log(f"в кеше не-exe ({docker}) — ищу заново", "WARN")
+            log(f"cached docker is not an exe ({docker}) - searching again", "WARN")
         found = find_docker()
         if not found:
-            log("docker.exe не найден. Поставь Docker Desktop с docker.com", "ERROR")
-            return "fail"
+            if args.check:
+                log("docker.exe not found (a normal run would offer to install it)",
+                    "WARN")
+                return "fail"
+            found = install_docker_desktop()
+            if not found:
+                log("Docker Desktop is not installed - install it from docker.com "
+                    "and rerun setup", "ERROR")
+                return "fail"
         cache.set("docker", found)
         docker = found
         status = "fixed"
         log(f"docker: {docker}")
 
-    if not docker_alive(docker):
-        log("демон Docker не отвечает", "WARN")
+    state, detail = docker_state(docker)
+    if state == "denied":
+        log(f"Docker is running, but its pipe is not reachable: {detail[:200]}",
+            "ERROR")
+        log("this is an environment restriction (permissions/sandbox), not a "
+            "Docker setting; the docker phase and smoke only work where the pipe "
+            "is reachable", "ERROR")
+        return "fail"
+    if state != "up":
+        log("the Docker daemon does not respond", "WARN")
         if args.check:
             return "fail"
         consent = cache.get("docker_autostart_ok")
         if consent is None:
-            answer = ask_choice("Docker Desktop не запущен. Запустить? (y/n)", "y",
+            answer = ask_choice("Docker Desktop is not running. Start it? (y/n)", "y",
                                 ("y", "n"))
             if answer != "y":
-                log("запусти Docker Desktop и повтори setup", "ERROR")
+                log("start Docker Desktop and rerun setup", "ERROR")
                 return "fail"
             cache.set("docker_autostart_ok", True)
         if not start_docker_desktop(cache, args):
@@ -1044,8 +1184,8 @@ def phase_docker(cache: Cache, args) -> str:
 
     rc, out = run([docker, "compose", "version", "--short"], timeout=20)
     if rc != 0:
-        log(f"docker compose v2 недоступен: {out[:200]}", "ERROR")
-        log("обнови Docker Desktop", "ERROR")
+        log(f"docker compose v2 is unavailable: {out[:200]}", "ERROR")
+        log("update Docker Desktop", "ERROR")
         return "fail"
     compose_version = out.strip().splitlines()[0] if out.strip() else "?"
     cache.set("compose_version", compose_version)
@@ -1053,20 +1193,19 @@ def phase_docker(cache: Cache, args) -> str:
     rc, _ = run([docker, "image", "inspect", IMAGE], timeout=20)
     if rc != 0:
         if args.check:
-            log(f"образа {IMAGE} нет (в обычном режиме скачаю)", "WARN")
+            log(f"the {IMAGE} image is missing (a normal run would pull it)", "WARN")
             return "fail"
-        answer = ask_choice(f"Скачать образ {IMAGE} (~30 МБ)? (y/n)", "y",
-                            ("y", "n"))
+        answer = ask_choice(f"Pull the {IMAGE} image (~30 MB)? (y/n)", "y", ("y", "n"))
         if answer != "y":
             return "fail"
-        log(f"качаю {IMAGE}")
+        log(f"pulling {IMAGE}")
         rc, out = run([docker, "pull", IMAGE], timeout=900)
         if rc != 0:
-            log(f"pull не удался: {out[:300]}", "ERROR")
+            log(f"pull failed: {out[:300]}", "ERROR")
             return "fail"
         status = "fixed"
     cache.set("image", IMAGE)
-    log(f"docker: compose {compose_version}, образ {IMAGE} на месте")
+    log(f"docker: compose {compose_version}, image {IMAGE} is present")
     return status
 
 
@@ -1075,10 +1214,10 @@ def phase_docker(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 
 def find_llama(cache: Cache) -> tuple[list[str] | None, str]:
-    cached = cache.get("llama_cmd")
+    cached = cache.get("llama_exe")
     if cached and Path(cached).exists():
         sub = cache.get("llama_subcmd")
-        return [cached] + ([sub] if sub else []), "кеш"
+        return [cached] + ([sub] if sub else []), "cache"
 
     for name in ("llama-server", "llama"):
         exe = which_exe(name)
@@ -1089,7 +1228,7 @@ def find_llama(cache: Cache) -> tuple[list[str] | None, str]:
 
     if TOOLS_DIR.is_dir():
         for path in TOOLS_DIR.rglob("llama-server.exe"):
-            return [str(path)], f"локально: {path}"
+            return [str(path)], f"local: {path}"
 
     for base in (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "llama.cpp",
                  Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WinGet/Links",
@@ -1097,22 +1236,23 @@ def find_llama(cache: Cache) -> tuple[list[str] | None, str]:
         if not base.is_dir():
             continue
         for path in base.rglob("llama-server.exe"):
-            return [str(path)], f"типовое место: {path}"
+            return [str(path)], f"typical location: {path}"
         for path in base.rglob("llama.exe"):
-            return [str(path), "serve"], f"типовое место: {path}"
-    return None, "не найден"
+            return [str(path), "serve"], f"typical location: {path}"
+    return None, "not found"
 
 
 def llama_release() -> dict | None:
-    """latest release из api.github.com (напрямую или через зеркало)."""
+    """Latest release from api.github.com (directly or through a mirror)."""
     data = http_json(GH_API)
     return data if isinstance(data, dict) and data.get("assets") is not None else None
 
 
 def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, str]:
-    """(main, cudart, cuda). Предпочитаем 12.x: драйвер 560 его держит.
+    """(main, cudart, cuda). Prefer 12.x: driver 560 supports it.
 
-    Если релиза нет (api.github.com недоступен), собираем имена по шаблону.
+    Without a release (api.github.com is unreachable) the asset names are
+    built from the template.
     """
     names = [a.get("name", "") for a in (release or {}).get("assets", [])]
     main_re = re.compile(r"^llama-.+-bin-win-cu(?:da-)?(\d+(?:\.\d+)?)-x64\.zip$")
@@ -1149,9 +1289,9 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
     tag = (release or {}).get("tag_name") or cache.get("llama_tag") or PINNED_LLAMA_TAG
     main_name, cudart_name, cuda = pick_llama_assets(release, tag)
     if release is None:
-        log(f"api.github.com недоступен — беру закреплённую сборку {tag}", "WARN")
+        log(f"api.github.com is unreachable - using pinned build {tag}", "WARN")
     base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/"
-    log(f"ставлю llama.cpp {tag} (cu{cuda}) в {TOOLS_DIR}")
+    log(f"installing llama.cpp {tag} (cu{cuda}) into {TOOLS_DIR}")
 
     def fetch_zip(name: str) -> bool:
         archive_path = LOGS_DIR / name
@@ -1163,7 +1303,7 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
             return False
         if not zipfile.is_zipfile(archive_path):
             head = archive_path.read_bytes()[:16]
-            log(f"{name}: это не zip ({head!r}) — вероятно, страница-заглушка зеркала",
+            log(f"{name}: not a zip ({head!r}) - probably a mirror stub page",
                 "ERROR")
             archive_path.unlink(missing_ok=True)
             return False
@@ -1171,24 +1311,25 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
             with zipfile.ZipFile(archive_path) as archive:
                 archive.extractall(TOOLS_DIR)
         except (zipfile.BadZipFile, OSError) as exc:
-            log(f"{name}: распаковка не удалась: {exc}", "ERROR")
+            log(f"{name}: extraction failed: {exc}", "ERROR")
             return False
         finally:
             archive_path.unlink(missing_ok=True)
-        log(f"{name}: распакован ({size} -> {archive_path.name})")
+        log(f"{name}: extracted ({size} -> {archive_path.name})")
         return True
 
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     if not fetch_zip(main_name):
-        return None, "скачивание не удалось"
+        return None, "download failed"
     if cudart_name and not fetch_zip(cudart_name):
-        warn(f"cudart ({cudart_name}) не скачался — llama-server может не найти CUDA-рантайм")
+        warn(f"cudart ({cudart_name}) did not download - llama-server may miss "
+             "the CUDA runtime")
 
     for path in TOOLS_DIR.rglob("llama-server.exe"):
         cache.set("llama_tag", tag)
         cache.set("llama_cuda", cuda)
-        return [str(path)], f"установлен: {path}"
-    return None, "llama-server.exe не найден после распаковки"
+        return [str(path)], f"installed: {path}"
+    return None, "llama-server.exe not found after extraction"
 
 
 def parse_help_flags(help_text: str) -> set[str]:
@@ -1199,21 +1340,22 @@ def parse_help_flags(help_text: str) -> set[str]:
 
 def llama_flags_ok(cmd: list[str], flags: set[str], cache: Cache) -> bool:
     if "--jinja" not in flags:
-        log("в сборке нет --jinja: без него не будет tool calls, проект бесполезен", "ERROR")
-        log("поставь свежую сборку llama.cpp", "ERROR")
+        log("this build has no --jinja: without it there are no tool calls",
+            "ERROR")
+        log("install a current llama.cpp build", "ERROR")
         return False
     if not ({"-c", "--ctx-size"} & flags):
-        log("в сборке нет -c/--ctx-size", "ERROR")
+        log("this build has no -c/--ctx-size", "ERROR")
         return False
     if not ({"--host", "--port"} <= flags):
-        log("в сборке нет --host/--port", "ERROR")
+        log("this build has no --host/--port", "ERROR")
         return False
     for name, variants in (("reasoning", ("--reasoning-budget", "--reasoning")),
                            ("no-mmproj", ("--no-mmproj",)),
                            ("cache-ram", ("--cache-ram",)),
                            ("flash-attn", ("-fa", "--flash-attn"))):
         if not (set(variants) & flags):
-            warn(f"в сборке нет флагов {name} — соответствующая настройка пропускается")
+            warn(f"this build has no {name} flags - that setting is skipped")
     cache.set("llama_flags", sorted(flags))
     return True
 
@@ -1225,22 +1367,23 @@ def phase_llama(cache: Cache, args) -> str:
     if cmd:
         exe = cmd[0]
         if cached_stamp and cached_stamp == stamp(exe) and cache.get("llama_flags"):
-            log(f"llama: {exe} (отпечаток совпал)")
+            log(f"llama: {exe} (fingerprint matches)")
             return "ok"
         log(f"llama: {source}")
     else:
         if args.check:
-            log("llama.cpp не найден (в обычном режиме поставлю с GitHub)", "WARN")
+            log("llama.cpp not found (a normal run would install it from GitHub)",
+                "WARN")
             return "fail"
-        answer = ask_choice("llama.cpp не найден. Поставить CUDA-сборку с GitHub? (y/n)",
-                            "y", ("y", "n"))
+        answer = ask_choice("llama.cpp not found. Install the CUDA build from "
+                            "GitHub? (y/n)", "y", ("y", "n"))
         if answer != "y":
-            log("llama.cpp не установлен. Скачай CUDA-сборку с "
-                "github.com/ggml-org/llama.cpp/releases и запусти setup заново", "ERROR")
+            log("llama.cpp is not installed. Download a CUDA build from "
+                "github.com/ggml-org/llama.cpp/releases and rerun setup", "ERROR")
             return "fail"
         cmd, source = install_llama(cache, args)
         if cmd is None:
-            log(f"установка llama.cpp не удалась: {source}", "ERROR")
+            log(f"llama.cpp installation failed: {source}", "ERROR")
             cache.drop("llama_exe", "llama_subcmd", "llama_exe_stamp", "llama_flags")
             return "fail"
         status = "fixed"
@@ -1255,7 +1398,7 @@ def phase_llama(cache: Cache, args) -> str:
 
     rc, help_text = run(cmd + ["--help"], timeout=45)
     if rc != 0:
-        log(f"--help вернул {rc}: {help_text[:300]}", "ERROR")
+        log(f"--help returned {rc}: {help_text[:300]}", "ERROR")
         return "fail"
     flags = parse_help_flags(help_text)
     cache.set("llama_help_hash", hashlib.sha256(
@@ -1266,15 +1409,15 @@ def phase_llama(cache: Cache, args) -> str:
     free_mib = gpu_free_mib()
     name = gpu_name()
     if not name:
-        log("CUDA-видеокарта не найдена: поддерживается только NVIDIA", "ERROR")
+        log("no CUDA GPU found: only NVIDIA is supported", "ERROR")
         return "fail"
     cache.set("gpu_name", name)
     if not free_mib:
-        warn("не удалось прочитать свободную VRAM — контекст придётся задать вручную")
+        warn("free VRAM is unknown - the context has to be set manually")
     else:
         total_mib = gpu_total_mib()
         busy = total_mib - free_mib
-        log(f"GPU: {name}, {free_mib} MiB свободно из {total_mib} (занято {busy} MiB)")
+        log(f"GPU: {name}, {free_mib} MiB free of {total_mib} ({busy} MiB in use)")
     cache.set("vram_free_mib", free_mib)
     cache.set("vram_total_mib", gpu_total_mib())
     cache.set("ram_total_mib", ram_total_mib())
@@ -1282,7 +1425,7 @@ def phase_llama(cache: Cache, args) -> str:
     cache.set("llama_subcmd", subcmd)
     cache.set("llama_exe_stamp", stamp(exe))
     cache.set("llama_version_full", version)
-    log(f"llama: {version}, флагов найдено {len(flags)}")
+    log(f"llama: {version}, {len(flags)} flags found")
     return status
 
 
@@ -1314,7 +1457,8 @@ def hf_search(name: str) -> str | None:
                        -int(m.get("downloads") or 0)),
     )
     for repo in ranked[:8]:
-        print(f"    {repo.get('id')}  ↓{repo.get('downloads')}  ♥{repo.get('likes')}")
+        print(f"    {repo.get('id')}  down {repo.get('downloads')}  "
+              f"likes {repo.get('likes')}")
     return ranked[0].get("id") if ranked else None
 
 
@@ -1329,7 +1473,7 @@ def hf_quants(repo: str) -> list[dict]:
         if not name.endswith(".gguf") or "mmproj" in name or name.endswith(".part"):
             continue
         if re.search(r"-\d{5}-of-\d{5}\.gguf$", name):
-            continue                       # шарды не поддерживаем
+            continue                       # sharded models are not supported
         lfs = entry.get("lfs") or {}
         quants.append({
             "file": path,
@@ -1340,10 +1484,7 @@ def hf_quants(repo: str) -> list[dict]:
 
 
 def hf_peek_meta(repo: str, filename: str) -> dict | None:
-    """Заголовок GGUF чтением первых 128 КиБ — до скачивания гигабайтов.
-
-    Дороже не надо: 128 КиБ хватает на general.* и блок архитектуры.
-    """
+    """GGUF header from the first 128 KiB - before downloading gigabytes."""
     url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
     try:
         head = http_bytes(url, timeout=40, first=128 * 1024)
@@ -1359,52 +1500,51 @@ def download_hf(repo: str, quant: dict, cache: Cache) -> Path | None:
     target = MODELS_DIR / repo / quant["file"]
     expected = quant["size_mib"] * MIB
     if target.is_file() and abs(target.stat().st_size - expected) <= MIB:
-        log(f"уже скачано: {target}")
+        log(f"already downloaded: {target}")
         return target
     part = target.with_suffix(target.suffix + ".part")
     url = f"https://huggingface.co/{repo}/resolve/main/{quant['file']}"
     have = part.stat().st_size // MIB if part.exists() else 0
-    log(f"качаю {quant['file']}: {quant['size_mib']} MiB"
-        + (f" (уже есть {have} MiB, продолжу)" if have else ""))
+    log(f"downloading {quant['file']}: {quant['size_mib']} MiB"
+        + (f" ({have} MiB present, resuming)" if have else ""))
     try:
         download_to(url, part, timeout=1800, progress=True)
     except RuntimeError as exc:
-        log(f"скачивание не удалось: {str(exc)[:300]}", "ERROR")
-        log(f"частичный файл сохранён: {part} — запусти setup снова, докачает", "WARN")
+        log(f"download failed: {str(exc)[:300]}", "ERROR")
+        log(f"partial file kept: {part} - rerun setup to resume", "WARN")
         return None
     got_mib = part.stat().st_size // MIB
     if abs(got_mib - quant["size_mib"]) > 1:
-        log(f"размер не совпал: {got_mib} MiB вместо {quant['size_mib']} MiB", "ERROR")
+        log(f"size mismatch: {got_mib} MiB instead of {quant['size_mib']} MiB",
+            "ERROR")
         part.unlink(missing_ok=True)
         return None
     if quant.get("sha256"):
         digest = sha256_file(part, progress=True)
         if digest != quant["sha256"]:
             part.unlink(missing_ok=True)
-            log(f"sha256 не совпал: {digest[:16]} != {quant['sha256'][:16]}", "ERROR")
+            log(f"sha256 mismatch: {digest[:16]} != {quant['sha256'][:16]}", "ERROR")
             return None
     part.replace(target)
-    log(f"готово: {target}")
+    log(f"done: {target}")
     return target
-
-
-_MODEL_REQUEST = ""     # --model NAME (не путь): имя для поиска на HF
 
 
 def phase_model(cache: Cache, args) -> str:
     cached = cache.get("model_path")
     if cached and Path(cached).exists() and gguf_file_ok(Path(cached)):
         record = model_record(Path(cached))
-        log(f"модель из setup.json: {Path(cached).name} ({record['size_mib']} MiB, "
+        log(f"model from setup.json: {Path(cached).name} ({record['size_mib']} MiB, "
             f"{record['meta'].get('arch')})")
         _store_model(cache, record)
         return "ok"
     if cached:
-        log(f"в setup.json модель есть, но файла нет или это не GGUF: {cached}", "WARN")
+        log(f"setup.json names a model, but the file is missing or not GGUF: {cached}",
+            "WARN")
 
     candidates = local_models()
     if candidates:
-        print("\n    Найдено локально (выбор всё равно за тобой):")
+        print("\n    Found locally (the choice is still yours):")
         for i, cand in enumerate(candidates, 1):
             meta = cand["meta"]
             print(f"    [{i}] {cand['label']}  |  {cand['source']}  |  "
@@ -1413,17 +1553,18 @@ def phase_model(cache: Cache, args) -> str:
             print(f"         {cand['path']}")
 
     if args.check:
-        log("модель не задана в setup.json (в обычном прогоне спрошу)", "WARN")
+        log("no model in setup.json (a normal run would ask)", "WARN")
         return "todo"
 
-    # Дефолта нет: скрипт не выбирает модель за пользователя. --model — это
-    # уже его решение, переданное флагом.
+    # No default: the script does not choose a model for you. --model is
+    # already the human's decision, passed as a flag.
     raw = _MODEL_REQUEST or ask(
-        "Модель: номер из списка, путь к .gguf или имя для HF "
-        "(Enter не подставляет ничего)")
+        "Model: a number from the list, a path to .gguf, or a name to search on HF "
+        "(Enter picks nothing)")
 
     if not raw.strip():
-        log("модель не выбрана — укажи номер, путь или имя, иначе запускать нечего", "ERROR")
+        log("no model selected - provide a number, a path or a name, otherwise "
+            "there is nothing to run", "ERROR")
         return "fail"
 
     path: Path | None = None
@@ -1439,7 +1580,7 @@ def phase_model(cache: Cache, args) -> str:
 
     if path is not None:
         record = model_record(path)
-        log(f"модель: {path.name} ({record['size_mib']} MiB)")
+        log(f"model: {path.name} ({record['size_mib']} MiB)")
         _store_model(cache, record)
         return "fixed"
 
@@ -1448,32 +1589,33 @@ def phase_model(cache: Cache, args) -> str:
 
 def _model_from_hf(cache: Cache, args, request: str) -> str:
     if not request.strip():
-        log("нечего искать на HF: имя модели не задано", "ERROR")
+        log("nothing to search on HF: no model name given", "ERROR")
         return "fail"
     repo = request if "/" in request else hf_search(request)
     if not repo:
-        log("не нашёл модель ни локально, ни на HF", "ERROR")
+        log("model not found locally or on HF", "ERROR")
         return "fail"
     quants = hf_quants(repo)
     if not quants:
-        log(f"в {repo} нет однофайловых .gguf (шарды не поддерживаем)", "ERROR")
+        log(f"{repo} has no single-file .gguf (sharded models are not supported)",
+            "ERROR")
         return "fail"
     print(f"\n    {repo}:")
     shown = quants[:12]
     peeked = 0
     for i, quant in enumerate(shown, 1):
         meta: dict = {}
-        # Заголовок читаем только у трёх самых лёгких: 128 КиБ на кандидата.
+        # Read the header of the three lightest candidates only: 128 KiB each.
         if peeked < 3:
             meta = hf_peek_meta(repo, quant["file"]) or {}
             quant["meta"] = meta
             peeked += 1
         verdict = _fit_verdict(quant["size_mib"], meta) if meta else "?"
         arch = (f"{meta.get('arch')}, ctx {meta.get('ctx_train')}"
-                if meta.get("arch") else "не читал заголовок")
+                if meta.get("arch") else "header not read")
         print(f"    [{i}] {quant['file']}  |  {quant['size_mib']} MiB  |  "
               f"{arch}  |  {verdict}")
-    pick = ask("Квант: номер из списка (Enter не подставляет)")
+    pick = ask("Quant: a number from the list (Enter picks nothing)")
     index = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(shown) else 0
     quant = shown[index]
     if not quant.get("meta"):
@@ -1481,7 +1623,7 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
         quant["meta"] = meta
         print(f"    {quant['file']}: {quant['size_mib']} MiB, "
               f"{_fit_verdict(quant['size_mib'], meta)}")
-    answer = ask_choice(f"Скачать {quant['file']} ({quant['size_mib']} MiB)? (y/n)",
+    answer = ask_choice(f"Download {quant['file']} ({quant['size_mib']} MiB)? (y/n)",
                         "n", ("y", "n"))
     if answer != "y":
         return "fail"
@@ -1496,26 +1638,26 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
 
 
 def _fit_verdict(size_mib: int, meta: dict) -> str:
-    """Справка для пользователя, а не решение: что было бы при таком выборе."""
+    """A hint for the human, not a decision: what would happen with this choice."""
     free = gpu_free_mib()
     if not free:
-        return "VRAM неизвестна"
+        return "VRAM unknown"
     if not fits_weights(meta, size_mib, free):
-        plan = plan_context(meta, size_mib, gpu_total_mib() or free, fitted_buffer(free))
+        plan = plan_context(meta, size_mib, gpu_total_mib() or free)
         if plan["estimable"] and plan["ctx_max"] >= MIN_CTX:
-            return (f"сейчас не влезает, на свободной карте {plan['ctx_max'] // 1024}k")
-        return "не влезает"
-    plan = plan_context(meta, size_mib, free, fitted_buffer(free))
+            return (f"does not fit now, {plan['ctx_max'] // 1024}k on a free card")
+        return "does not fit"
+    plan = plan_context(meta, size_mib, free)
     if not plan["estimable"]:
-        return "влезает, KV не оценён"
+        return "fits, KV not estimated"
     busy = gpu_total_mib() - free if gpu_total_mib() else 0
     if plan["ctx_max"] < MIN_CTX and busy > 512:
-        return f"влезает, но VRAM занята ({busy} MiB) — закрой лишнее"
+        return f"fits, but VRAM is busy ({busy} MiB) - close something"
     if plan["ctx_max"] < MIN_CTX:
-        return "не влезает"
+        return "does not fit"
     if plan["ctx_max"] < DEFAULT_CTX:
-        return f"ctx≈{plan['ctx_max'] // 1024}k (занято {busy} MiB)"
-    return "влезает в 128k"
+        return f"ctx~{plan['ctx_max'] // 1024}k ({busy} MiB busy)"
+    return "fits in 128k"
 
 
 def _store_model(cache: Cache, record: dict) -> None:
@@ -1529,7 +1671,8 @@ def _store_model(cache: Cache, record: dict) -> None:
         cache.set("model_sha256", record["sha256"])
     cache.set("model_fingerprint", model_fingerprint(record))
     if not meta.get("has_chat_template"):
-        warn("в GGUF нет chat_template — tool calls не заработают; нужен instruct-вариант")
+        warn("the GGUF has no chat_template - tool calls will not work; an "
+             "instruct variant is required")
 
 
 # --------------------------------------------------------------------------- #
@@ -1539,43 +1682,60 @@ def _store_model(cache: Cache, record: dict) -> None:
 def phase_port(cache: Cache, args) -> str:
     status = "ok"
     cached = cache.get("port")
-    if args.port:
-        candidates = [int(args.port)]
-    elif cached:
-        candidates = [int(cached)] + [p for p in PORT_CANDIDATES if p != int(cached)]
-    else:
-        candidates = list(PORT_CANDIDATES)
 
-    if cached and not args.port:
+    if args.port:
+        ok, why = port_state(int(args.port))
+        if not ok:
+            log(f"--port {args.port}: {why}", "ERROR")
+            return "fail"
+        cache.set("port", int(args.port))
+        log(f"port: {args.port} (from --port)")
+        return "ok"
+
+    if cached:
         ok, why = port_state(int(cached))
         health = server_health(int(cached), timeout=2)
         if ok or health[0] in ("ok", "loading"):
             cache.set("port", int(cached))
-            log(f"порт: {cached} ({why})")
+            log(f"port: {cached} ({why})")
             return "ok"
-        log(f"кешированный порт {cached} больше не годится: {why}", "WARN")
+        log(f"cached port {cached} is no longer usable: {why}", "WARN")
         status = "fixed"
 
+    # First run (or setup.json deleted): a server from the previous session may
+    # still be alive. Reuse its port, otherwise a second server fights for VRAM.
+    model_path = cache.get("model_path") or ""
+    if not cached and model_path:
+        for candidate in PORT_CANDIDATES:
+            if server_health(candidate, timeout=1)[0] != "ok":
+                continue
+            if server_model_matches(candidate, model_path):
+                cache.set("port", candidate)
+                log(f"port: {candidate} (a server with this model is already "
+                    "running - reusing it)")
+                return "fixed"
+
+    candidates = list(PORT_CANDIDATES)
     picked = next((p for p in candidates if port_state(p)[0]), None)
     if picked is None:
-        log("нет свободных портов среди кандидатов — укажи порт флагом --port", "ERROR")
+        log("no free ports among the candidates - pass --port", "ERROR")
         return "fail"
     if args.check:
         cache.set("port", picked)
-        print(f"    (--check: взял бы порт {picked})")
+        print(f"    (--check: would take port {picked})")
         return "ok"
 
-    answer = ask(f"Порт ({port_state(picked)[1]})", str(picked))
+    answer = ask(f"Port ({port_state(picked)[1]})", str(picked))
     try:
         chosen = int(answer)
     except ValueError:
         chosen = picked
     ok, why = port_state(chosen)
     if not ok:
-        log(f"{why}; беру {picked}", "WARN")
+        log(f"{why}; using {picked}", "WARN")
         chosen = picked
     cache.set("port", chosen)
-    log(f"порт: {chosen}")
+    log(f"port: {chosen}")
     return status
 
 
@@ -1586,84 +1746,103 @@ def phase_port(cache: Cache, args) -> str:
 def phase_context(cache: Cache, args) -> str:
     model_path = cache.get("model_path")
     if not model_path or not Path(model_path).exists():
-        log("модель не задана — фаза контекста пропущена", "ERROR")
+        log("no model set - context phase skipped", "ERROR")
         return "fail"
+
+    # A server from a previous run already occupies VRAM, so planning against
+    # "free now" is wrong and reports a false "does not fit". The context is
+    # already fixed in /props; reuse it.
+    port = int(cache.get("port") or 0)
+    if port and server_health(port)[0] == "ok" \
+            and server_model_matches(port, model_path):
+        props = http_get_json(port, "/props") or {}
+        actual = (props.get("default_generation_settings", {}) or {}).get("n_ctx")
+        if actual:
+            cache.set("ctx", int(actual))
+            if args.ctx and int(args.ctx) != int(actual):
+                warn(f"the server already runs with context {actual}; {args.ctx} "
+                     "applies only after a server restart")
+            log(f"context: {actual} (server already running - reusing)")
+            return "ok"
+
     meta = gguf_meta(Path(model_path)) or {}
     weights_mib = Path(model_path).stat().st_size // MIB
     free_mib = gpu_free_mib() or int(cache.get("vram_free_mib") or 0)
     if not free_mib:
-        log("свободная VRAM неизвестна — не могу посчитать контекст", "ERROR")
+        log("free VRAM is unknown - cannot compute the context", "ERROR")
         return "fail"
     cache.set("vram_free_mib", free_mib)
 
-    buffer_mib = fitted_buffer(free_mib)
-    plan = plan_context(meta, weights_mib, free_mib, buffer_mib)
-    kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/токен"
-               + ("" if plan["exact"] else " (оценка)")) if plan["estimable"] \
-        else "KV не оценивается (гибридное внимание)"
-    log(f"веса {weights_mib} MiB, свободно {free_mib} MiB, "
-        f"буферы {buffer_mib} MiB, {kv_note}")
+    plan = plan_context(meta, weights_mib, free_mib, BUFFER_MIB)
+    kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/token"
+               + ("" if plan["exact"] else " (estimate)")) if plan["estimable"] \
+        else "KV not estimable (hybrid attention)"
+    log(f"weights {weights_mib} MiB, free {free_mib} MiB, "
+        f"buffers {BUFFER_MIB} MiB, {kv_note}")
     ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
 
     if args.ctx:
         chosen = int(args.ctx)
         cache.set("ctx", chosen)
-        log(f"контекст: {chosen} (из --ctx)")
+        log(f"context: {chosen} (from --ctx)")
         return "ok"
 
     if not fits_weights(meta, weights_mib, free_mib):
         short = int(weights_mib + BUFFER_MIB + plan["overhead_mib"] - free_mib)
-        log(f"модель не помещается: {plan['reason'] or 'веса + буферы больше свободной VRAM'}",
-            "ERROR")
-        log(f"не хватает ~{short} MiB VRAM: закрой браузер/лаунчеры/игры или возьми "
-            "квант меньше", "ERROR")
+        log(f"the model does not fit: {plan['reason'] or 'weights and buffers '
+            'exceed free VRAM'}", "ERROR")
+        log(f"~{short} MiB of VRAM short: close browser/launchers/games or pick "
+            "a smaller quant", "ERROR")
         candidate = _smaller_model_hint(weights_mib)
         if candidate:
-            log(f"альтернатива: {candidate}", "ERROR")
+            log(f"alternative: {candidate}", "ERROR")
         return "fail"
 
     ctx_max = plan["ctx_max"]
     if not plan["estimable"]:
         default = min(ctx_train, 32768)
-        warn(f"KV для архитектуры {meta.get('arch') or '?'} не оценить (гибридное "
-             f"внимание): влезание проверится запуском, предлагаю {default}")
+        warn(f"KV for {meta.get('arch') or '?'} is not estimable (hybrid "
+             f"attention): whether it fits is only proven by a real start; "
+             f"suggesting {default}")
     elif ctx_max >= ctx_train:
         default = ctx_train
-        log(f"контекст: {ctx_train} влезает целиком")
+        log(f"context: {ctx_train} fits entirely")
     else:
         default = max(ctx_max, MIN_CTX)
         if plan["exact"]:
-            need_mib = (weights_mib + plan["buffer_mib"]
-                        + plan["per_token_kib"] * ctx_train / 1024 + plan["overhead_mib"])
-            warn(f"в {ctx_train // 1024}k не влезает: нужно ~{need_mib:.0f} MiB, "
-                 f"свободно {free_mib} MiB. Максимум {ctx_max // 1024}k")
+            need_mib = (weights_mib + BUFFER_MIB
+                        + plan["per_token_kib"] * ctx_train / 1024
+                        + plan["overhead_mib"])
+            warn(f"{ctx_train // 1024}k does not fit: ~{need_mib:.0f} MiB needed, "
+                 f"{free_mib} MiB free. Maximum {ctx_max // 1024}k")
         else:
-            warn(f"оценка KV для {(meta.get('arch') or '?')} грубая "
-                 f"({plan['per_token_kib']:.0f} KiB/токен), реальный максимум может быть "
-                 f"больше {ctx_max}. Начни с {ctx_max} и повышай, если сервер поднимется")
+            warn(f"the KV estimate for {(meta.get('arch') or '?')} is rough "
+                 f"({plan['per_token_kib']:.0f} KiB/token); the real maximum may "
+                 f"be above {ctx_max}. Start with {ctx_max} and raise it if the "
+                 "server starts")
 
     if args.check:
         cache.set("ctx", default)
-        print(f"    (--check: взял бы контекст {default})")
+        print(f"    (--check: would take context {default})")
         return "ok"
 
-    answer = ask("Контекст", str(default))
+    answer = ask("Context", str(default))
     try:
         chosen = int(answer)
     except ValueError:
         chosen = default
     if plan["estimable"] and chosen > ctx_max:
         if plan["exact"]:
-            warn(f"{chosen} не влезает в VRAM — уменьшаю до {ctx_max}")
+            warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")
             chosen = ctx_max
         else:
-            warn(f"{chosen} больше расчётного максимума {ctx_max} — оставляю как есть, "
-                 "но при OOM уменьши контекст")
+            warn(f"{chosen} is above the estimated maximum {ctx_max} - keeping it, "
+                 "but lower the context on OOM")
     if chosen < MIN_CTX:
-        log(f"контекст {chosen} меньше минимума {MIN_CTX}", "ERROR")
+        log(f"context {chosen} is below the minimum {MIN_CTX}", "ERROR")
         return "fail"
     cache.set("ctx", chosen)
-    log(f"контекст: {chosen}")
+    log(f"context: {chosen}")
     return "ok"
 
 
@@ -1674,9 +1853,8 @@ def _smaller_model_hint(weights_mib: int) -> str:
             continue
         if not fits_weights(cand["meta"], cand["size_mib"], free):
             continue
-        if plan_context(cand["meta"], cand["size_mib"], free,
-                        fitted_buffer(free))["ctx_max"] >= MIN_CTX:
-            return f"{cand['label']} ({cand['size_mib']} MiB) — {cand['path']}"
+        if plan_context(cand["meta"], cand["size_mib"], free)["ctx_max"] >= MIN_CTX:
+            return f"{cand['label']} ({cand['size_mib']} MiB) - {cand['path']}"
     return ""
 
 
@@ -1684,41 +1862,52 @@ def _smaller_model_hint(weights_mib: int) -> str:
 # Phase: server
 # --------------------------------------------------------------------------- #
 
-def http_get_json(port: int, path: str, timeout: float = 2.0) -> dict | None:
+def _http_json(port: int, path: str, *, method: str = "GET",
+               payload: dict | None = None,
+               timeout: float = 2.0) -> tuple[int, dict | None, str]:
+    """(status, parsed JSON, error); status 0 means the request itself failed.
+
+    The single place that talks to llama-server: health, props and both probes
+    go through it.
+    """
     import http.client
+    body = json.dumps(payload) if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body else {}
     try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        conn.request("GET", path)
+        conn = http.client.HTTPConnection(LLAMA_HOST, port, timeout=timeout)
+        conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-        body = resp.read()
+        raw = resp.read()
+        status = resp.status
         conn.close()
-        if resp.status != 200:
-            return {"_status": resp.status}
-        return json.loads(body.decode("utf-8", "replace"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, http.client.HTTPException) as exc:
+        return 0, None, f"{type(exc).__name__}: {str(exc)[:120]}"
+    if not raw:
+        return status, {}, ""
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        return status, None, ""
+    return status, parsed if isinstance(parsed, dict) else None, ""
+
+
+def http_get_json(port: int, path: str, timeout: float = 2.0) -> dict | None:
+    status, payload, _ = _http_json(port, path, timeout=timeout)
+    if status == 0:
         return None
+    if status != 200:
+        return {"_status": status}
+    return payload
 
 
 def server_health(port: int, timeout: float = 2.0) -> tuple[str, dict | None]:
     """ok | loading | refused | foreign."""
-    import http.client
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
-        conn.request("GET", "/health")
-        resp = conn.getresponse()
-        body = resp.read()
-        conn.close()
-    except (ConnectionRefusedError, TimeoutError, socket.timeout):
+    status, payload, _ = _http_json(port, "/health", timeout=timeout)
+    if status == 0:
         return "refused", None
-    except (OSError, http.client.HTTPException):
-        return "refused", None
-    if resp.status == 200:
-        try:
-            parsed = json.loads(body or b"{}")
-        except json.JSONDecodeError:
-            parsed = {}
-        return "ok", parsed if isinstance(parsed, dict) else {}
-    if resp.status == 503:
+    if status == 200:
+        return "ok", payload or {}
+    if status == 503:
         return "loading", None
     return "foreign", None
 
@@ -1745,7 +1934,7 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     sub = cache.get("llama_subcmd")
     flags = set(cache.get("llama_flags") or [])
     cmd = [exe] + ([sub] if sub else [])
-    cmd += ["-m", cache.get("model_path"), "--host", "127.0.0.1", "--port", str(port),
+    cmd += ["-m", cache.get("model_path"), "--host", LLAMA_HOST, "--port", str(port),
             "--jinja"]
     if {"-c", "--ctx-size"} & flags:
         cmd += ["-c", str(ctx)]
@@ -1772,17 +1961,19 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
     LOGS_DIR.mkdir(exist_ok=True)
     flags_detached = 0
     if sys.platform == "win32":
-        flags_detached = 0x00000008 | 0x00000200    # DETACHED_PROCESS|NEW_PROCESS_GROUP
-    log(f"запускаю: {' '.join(cmd)}")
+        flags_detached = 0x00000008 | 0x00000200    # DETACHED | NEW_PROCESS_GROUP
+    log(f"starting: {' '.join(cmd)}")
+    exe_dir = Path(cmd[0]).resolve().parent
     try:
         with LLAMA_LOG.open("a", encoding="utf-8") as out:
             out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n")
             out.flush()
             proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, cwd=str(TOOLS_DIR),
+                                    stdin=subprocess.DEVNULL,
+                                    cwd=str(exe_dir) if exe_dir.is_dir() else None,
                                     creationflags=flags_detached)
     except OSError as exc:
-        log(f"запуск не удался: {exc}", "ERROR")
+        log(f"start failed: {exc}", "ERROR")
         return False
     cache.set("server_pid", proc.pid)
     cache.set("server_started_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
@@ -1792,17 +1983,18 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
     while time.monotonic() < deadline:
         state = server_health(port)[0]
         if state == "ok":
-            log(f"сервер готов (pid {proc.pid})")
+            log(f"server is ready (pid {proc.pid})")
             return True
         if proc.poll() is not None:
-            log(f"процесс умер с кодом {proc.returncode}", "ERROR")
+            log(f"process exited with code {proc.returncode}", "ERROR")
             _explain_server_crash()
             return False
         time.sleep(5)
-        sys.stdout.write(f"\r    жду /health… {int(time.monotonic() - (deadline - 180))}s")
+        sys.stdout.write(f"\r    waiting for /health... "
+                         f"{int(time.monotonic() - (deadline - 180))}s")
         sys.stdout.flush()
     sys.stdout.write("\n")
-    log("сервер не ответил за 180s", "ERROR")
+    log("the server did not answer within 180s", "ERROR")
     _explain_server_crash()
     return False
 
@@ -1818,63 +2010,54 @@ def _explain_server_crash() -> None:
         print("\n".join(tail.splitlines()[-18:]))
     lowered = tail.lower()
     if "out of memory" in lowered or "cudamalloc" in lowered:
-        log("похоже на нехватку VRAM: уменьши контекст (--ctx) или возьми квант меньше",
-            "ERROR")
+        log("looks like VRAM shortage: lower the context (--ctx) or pick a "
+            "smaller quant", "ERROR")
     elif "cannot find" in lowered or "dll" in lowered or "0xc0000135" in lowered:
-        log("похоже, не хватает DLL: CUDA-рантайм или VC++ redist", "ERROR")
+        log("looks like missing DLLs: CUDA runtime or the VC++ redistributable",
+            "ERROR")
     elif "unknown argument" in lowered or "invalid argument" in lowered:
-        log("сборка не понимает какой-то флаг — сверься с llama-server --help", "ERROR")
+        log("this build does not understand a flag - check llama-server --help",
+            "ERROR")
 
 
 def probe_chat(port: int) -> tuple[bool, str, dict]:
-    import http.client
-    body = json.dumps({
+    payload = {
         "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
         "max_tokens": 16, "stream": False, "cache_prompt": True,
         "chat_template_kwargs": {"enable_thinking": False},
-    })
+    }
+    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
+                                     payload=payload, timeout=90)
     stats = {"reasoning": 0, "text": ""}
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
-        conn.request("POST", "/v1/chat/completions", body=body,
-                     headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        payload = json.loads(resp.read().decode("utf-8", "replace"))
-        conn.close()
-    except Exception as exc:                        # noqa: BLE001
-        return False, f"{type(exc).__name__}: {str(exc)[:120]}", stats
-    if resp.status != 200:
-        return False, f"HTTP {resp.status}", stats
-    choice = (payload.get("choices") or [{}])[0]
+    if status == 0:
+        return False, error, stats
+    if status != 200:
+        return False, f"HTTP {status}", stats
+    choice = ((body or {}).get("choices") or [{}])[0]
     message = choice.get("message") or {}
     stats["text"] = (message.get("content") or "").strip()
     stats["reasoning"] = len(message.get("reasoning_content") or "")
-    return bool(stats["text"]), stats["text"][:80] or "(пусто)", stats
+    return bool(stats["text"]), stats["text"][:80] or "(empty)", stats
 
 
 def probe_tools(port: int) -> tuple[bool, str]:
-    import http.client
-    tools = [{"type": "function", "function": {
-        "name": "ping",
-        "description": "Test tool. Call it with {'value': 'pong'}.",
-        "parameters": {"type": "object", "properties": {"value": {"type": "string"}},
-                       "required": ["value"]}}}]
-    body = json.dumps({
+    payload = {
         "messages": [{"role": "user", "content": "Call the ping tool with value=pong."}],
-        "tools": tools, "tool_choice": "auto", "max_tokens": 64, "stream": False,
-    })
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=90)
-        conn.request("POST", "/v1/chat/completions", body=body,
-                     headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        payload = json.loads(resp.read().decode("utf-8", "replace"))
-        conn.close()
-    except Exception as exc:                        # noqa: BLE001
-        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
-    if resp.status != 200:
-        return False, f"HTTP {resp.status}"
-    message = ((payload.get("choices") or [{}])[0].get("message") or {})
+        "tools": [{"type": "function", "function": {
+            "name": "ping",
+            "description": "Test tool. Call it with {'value': 'pong'}.",
+            "parameters": {"type": "object",
+                           "properties": {"value": {"type": "string"}},
+                           "required": ["value"]}}}],
+        "tool_choice": "auto", "max_tokens": 64, "stream": False,
+    }
+    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
+                                     payload=payload, timeout=90)
+    if status == 0:
+        return False, error
+    if status != 200:
+        return False, f"HTTP {status}"
+    message = (((body or {}).get("choices") or [{}])[0].get("message") or {})
     calls = message.get("tool_calls") or []
     if calls:
         return True, str(calls[0].get("function", {}).get("name"))
@@ -1889,67 +2072,70 @@ def phase_server(cache: Cache, args) -> str:
 
     if state == "ok":
         if model_path and server_model_matches(port, model_path):
-            log(f"сервер уже поднят на порту {port} с нужной моделью — переиспользую")
+            log(f"a server with the right model is already running on port {port} "
+                "- reusing it")
             cache.set("server_cmd", cache.get("server_cmd") or "")
             return "ok"
-        log(f"на порту {port} сервер с ДРУГОЙ моделью", "WARN")
+        log(f"port {port} serves a DIFFERENT model", "WARN")
         if args.no_start or args.check:
             return "fail"
-        answer = ask_choice("Перезапустить его? (y=перезапуск / n=другой порт)", "y",
-                            ("y", "n"))
+        answer = ask_choice("Restart it? (y=restart / n=another port)", "y", ("y", "n"))
         if answer != "y":
             return "fail"
         pid = cache.get("server_pid")
         if pid and is_our_llama(int(pid), port):
             kill_pid(int(pid))
         else:
-            log("это чужой процесс — сам не убиваю. Останови его руками или смени порт",
-                "ERROR")
+            log("this is a foreign process - not killing it. Stop it manually or "
+                "change the port", "ERROR")
             return "fail"
     elif state == "loading":
-        log("сервер поднимается, жду до 120s")
+        log("the server is starting, waiting up to 120s")
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and server_health(port)[0] == "loading":
             time.sleep(5)
         state = server_health(port)[0]
 
     if args.no_start:
-        log(f"состояние сервера: {state} (--no-start)", "WARN")
+        log(f"server state: {state} (--no-start)", "WARN")
         return "fail" if state != "ok" else "ok"
 
     if state in ("foreign", "refused") and args.check:
-        log(f"сервер не готов (состояние: {state})", "WARN")
+        log(f"the server is not ready (state: {state})", "WARN")
         return "fail"
 
     cmd = build_server_cmd(cache, ctx, port)
     if not Path(cmd[0]).exists():
-        log("llama-server не найден по кешированному пути", "ERROR")
+        log("llama-server is missing at the cached path", "ERROR")
         return "fail"
     if not launch_server(cache, cmd, port):
         return "fail"
 
     ok, detail, chat_stats = probe_chat(port)
     if not ok:
-        log(f"P1 chat не прошёл: {detail}", "ERROR")
+        log(f"P1 chat failed: {detail}", "ERROR")
         return "fail"
-    log(f"P1 chat: ок ({detail!r})")
+    log(f"P1 chat: ok ({detail!r})")
 
     tools_ok, tool_detail = probe_tools(port)
     if not tools_ok:
-        warn(f"P2 tools: модель не вызвала тулзу ({tool_detail}) — агенты будут text-only")
-        answer = ask_choice("Продолжить с text-only моделью? (y/n)", "y", ("y", "n"))
+        warn(f"P2 tools: the model did not call a tool ({tool_detail}) - agents "
+             "will be text-only")
+        answer = ask_choice("Continue with a text-only model? (y/n)", "y", ("y", "n"))
         if answer != "y":
             return "fail"
     else:
-        log(f"P2 tools: ок ({tool_detail})")
+        log(f"P2 tools: ok ({tool_detail})")
 
     if chat_stats["reasoning"]:
-        warn("P3: модель эмитит reasoning_content. В лог пишем отдельным событием, "
-             "из контекста хода не выпиливаем — иначе prefill с нуля")
+        warn("P3: the model emits reasoning_content. It is logged as a separate "
+             "event and kept in the turn context, otherwise prefill starts from "
+             "scratch")
     props = http_get_json(port, "/props") or {}
-    actual_ctx = props.get("default_generation_settings", {}).get("n_ctx") or props.get("n_ctx")
+    actual_ctx = (props.get("default_generation_settings", {}) or {}).get("n_ctx") \
+        or props.get("n_ctx")
     if actual_ctx:
-        log(f"сервер сообщает контекст {actual_ctx} (запрошен {ctx})")
+        log(f"the server reports context {actual_ctx} (requested {ctx})")
     return "fixed"
 
 
@@ -1964,10 +2150,17 @@ def compose_env(target: Path) -> dict:
     return env
 
 
+def world_env(target: Path, cache: Cache) -> dict:
+    """Environment for a world: container name/image plus the verified docker path."""
+    env = compose_env(target)
+    env["LLM_SANDBOX_DOCKER"] = docker_exe(cache)
+    return env
+
+
 def phase_smoke(cache: Cache, args) -> str:
-    docker = cache.get("docker")
-    if not docker:
-        log("docker не настроен — смоук пропущен", "ERROR")
+    docker = docker_exe(cache)
+    if not cache.get("docker"):
+        log("docker is not configured - smoke skipped", "ERROR")
         return "fail"
     rc, out = run([docker, "compose", "-f", str(REPO_ROOT / "docker-compose.yml"),
                    "config", "-q"], timeout=30,
@@ -1976,16 +2169,16 @@ def phase_smoke(cache: Cache, args) -> str:
     if rc != 0:
         log(f"docker compose config: {out[:200]}", "ERROR")
         return "fail"
-    log("L0: compose валиден")
+    log("L0: compose is valid")
 
     if args.no_smoke:
-        log("смоук пропущен (--no-smoke)", "WARN")
+        log("smoke skipped (--no-smoke)", "WARN")
         return "ok"
     if not args.deep:
-        log("L2 не запускаю: нужен --deep (полный цикл с реальной LLM)")
+        log("L2 not started: it needs --deep (a full cycle with the real LLM)")
         return "ok"
     if args.check:
-        log("--check: L2 не запускаю", "WARN")
+        log("--check: L2 not started", "WARN")
         return "fail"
 
     target = REPO_ROOT / "checkpoints" / "setup_smoke"
@@ -2006,9 +2199,24 @@ def phase_smoke(cache: Cache, args) -> str:
     cfg["budget"]["total_pool_s"] = 20.0
     (target / "cfg.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
                                      encoding="utf-8")
-    log(f"L2: прогон одного раунда в {target}")
-    rc, out = run([cache.get("venv") or sys.executable, str(REPO_ROOT / "run.py"),
-                   str(target)], timeout=300, cwd=REPO_ROOT)
+    runner_python = world_python(cache)
+    if cache.get("venv_unusable"):
+        log("L2: the venv cannot write worlds - running on system python")
+    log(f"L2: docker={docker} (PATH gives {shutil.which('docker') or '-'})")
+    env = world_env(target, cache)
+    log(f"L2: one round in {target}")
+    # run.py creates fs/state itself, but already in a child process. If the
+    # directory was just copied and is still being scanned (or carries odd
+    # permissions), mkdir there fails with WinError 5. Prepare them here: setup
+    # owns the smoke world and run.py accepts ready directories.
+    for sub in ("fs", "state"):
+        try:
+            (target / sub).mkdir(exist_ok=True)
+        except OSError as exc:
+            log(f"L2: cannot create {target / sub}: {exc}", "ERROR")
+            return "fail"
+    rc, out = run([runner_python, str(REPO_ROOT / "run.py"), str(target)],
+                  timeout=300, cwd=REPO_ROOT, env=env)
     log_lines = []
     log_file = target / "state" / "log.jsonl"
     if log_file.is_file():
@@ -2017,18 +2225,18 @@ def phase_smoke(cache: Cache, args) -> str:
     container = f"sbx-{target.name}"
     probe = run([docker, "exec", container, "timeout", "2", "bash", "-c",
                  f"</dev/tcp/host.docker.internal/{cache.get('port')}"], timeout=30)
-    run([docker, "compose", "-f", str(target / "docker-compose.yml"), "down", "--remove-orphans"],
-        timeout=120, env=compose_env(target))
+    run([docker, "compose", "-f", str(target / "docker-compose.yml"), "down",
+         "--remove-orphans"], timeout=120, env=world_env(target, cache))
     if rc != 0:
-        log(f"L2: run.py вернул {rc}\n{out[-1200:]}", "ERROR")
+        log(f"L2: run.py returned {rc}\n{out[-1200:]}", "ERROR")
         return "fail"
     if not {"gen", "tool"} <= events:
-        log(f"L2: в логе нет gen/tool, события: {sorted(events)}", "ERROR")
+        log(f"L2: the log has no gen/tool, events: {sorted(events)}", "ERROR")
         return "fail"
     if probe[0] == 0:
-        warn(f"ИЗОЛЯЦИЯ: контейнер достаёт LLM на порту {cache.get('port')} — "
-             "агент может обойти бюджет")
-    log("L2: gen и tool есть, изоляция держится")
+        warn(f"ISOLATION: the container reaches the LLM on port "
+             f"{cache.get('port')} - an agent can bypass the budget")
+    log("L2: gen and tool present, isolation holds")
     cache.set("smoke_level", "L2")
     cache.set("smoke_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
     cache.set("smoke_fingerprint", "|".join(str(cache.get(k)) for k in (
@@ -2041,11 +2249,13 @@ def phase_smoke(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 
 def phase_report(cache: Cache, args) -> str:
-    rows = [(name, _PHASE_STATUS.get(name, "?")) for name in PHASE_ORDER if name != "report"]
+    rows = [(name, _PHASE_STATUS.get(name, "?")) for name in PHASE_ORDER
+            if name != "report"]
     width = max(len(name) for name, _ in rows) + 2
-    print("\n  компонент".ljust(width + 12) + "статус".ljust(10) + "значение")
+    print("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
     values = {
-        "python": cache.get("venv") or cache.get("python"),
+        "python": (world_python(cache)
+                   + (" (venv unusable)" if cache.get("venv_unusable") else "")),
         "docker": f"{cache.get('compose_version') or '?'}, {cache.get('image') or '?'}",
         "llama": cache.get("llama_version") or cache.get("llama_exe") or "",
         "model": (f"{Path(cache.get('model_path')).name} "
@@ -2058,33 +2268,32 @@ def phase_report(cache: Cache, args) -> str:
     }
     for name, status in rows:
         print(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
-    print("\n  ok — работает   fixed — починил   todo — спрошу при запуске"
-          "\n  fail — сломано   skip — не проверял: не готова зависимость")
+    print("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
+          "\n  fail - broken   skip - not checked: a dependency is not ready")
 
     free = gpu_free_mib()
     total = gpu_total_mib()
+    port = int(cache.get("port") or 0)
+    server_up = bool(cache.get("server_pid")) and bool(port) \
+        and server_health(port)[0] == "ok"
     if total:
         busy = total - free
-        print(f"\n  VRAM: {free} MiB свободно из {total} (занято {busy} MiB)")
-        if busy > 512:
-            ctx = int(cache.get("ctx") or 0)
-            gain = ""
-            if cache.get("model_path") and ctx:
-                meta = gguf_meta(Path(cache.get("model_path"))) or {}
-                widen = plan_context(meta, cache.get("model_size_mib") or 0, total)
-                if widen["estimable"] and widen["ctx_max"] > ctx:
-                    gain = (f"; при полностью свободной карте хватило бы на "
-                            f"{widen['ctx_max'] // 1024}k вместо {ctx // 1024}k")
-            print(f"  VRAM занята ({busy} MiB — браузер, лаунчеры, игры): освободи её, и "
-                  f"контекст вырастет{gain}")
-    if cache.get("server_pid"):
-        print(f"\n  сервер: http://127.0.0.1:{cache.get('port')} (pid {cache.get('server_pid')})")
-        print(f"  остановить: taskkill /PID {cache.get('server_pid')} /T /F")
-    print("\n  дальше:")
-    print("    python deploy.py            # снимок текущей среды в checkpoints/")
-    print("    python run.py               # один прогон в свежем снимке")
+        print(f"\n  VRAM: {free} MiB free of {total} ({busy} MiB in use)")
+        if server_up:
+            print(f"  part of it is held by our llama-server (pid "
+                  f"{cache.get('server_pid')}); it frees on stop")
+        elif busy > 512:
+            print(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
+                  "free it and the context grows")
+    if server_up:
+        print(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
+        print(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
+    print("\n  next:")
+    print("    python deploy.py            # snapshot the current environment "
+          "into checkpoints/")
+    print("    python run.py               # one run in the fresh snapshot")
     if _WARNINGS:
-        print(f"\n  предупреждений: {len(_WARNINGS)} (подробности в logs/setup.log)")
+        print(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
     return "ok"
 
 
@@ -2094,8 +2303,8 @@ def phase_report(cache: Cache, args) -> str:
 
 PHASE_ORDER = ["python", "docker", "llama", "model", "port", "context", "server",
                "smoke", "report"]
-# Фаза не запускается, если не готова та, от которой она зависит: иначе один
-# сломанный компонент даёт каскад «провалов» и прячет настоящую причину.
+# A phase does not run when its dependency is not ready: otherwise one broken
+# component produces a cascade of "failures" and hides the real cause.
 BLOCKED_BY = {
     "context": ("model",),
     "server": ("llama", "model", "port", "context"),
@@ -2115,24 +2324,24 @@ PHASES = {
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="поднять окружение llm_sandbox")
-    parser.add_argument("--check", action="store_true", help="только диагностика")
-    parser.add_argument("--reset", action="store_true", help="игнорировать setup.json")
-    parser.add_argument("--model", help="путь к .gguf или имя модели")
-    parser.add_argument("--port", type=int, help="порт llama-server")
-    parser.add_argument("--ctx", type=int, help="длина контекста")
-    parser.add_argument("--device", type=int, help="номер CUDA-устройства")
-    parser.add_argument("--llama", help="путь к llama-server.exe или папке")
-    parser.add_argument("--llama-tag", help="тег сборки llama.cpp (например b7075)")
-    parser.add_argument("--no-start", action="store_true", help="сервер не запускать")
-    parser.add_argument("--no-smoke", action="store_true", help="смоук пропустить")
+    parser = argparse.ArgumentParser(description="bring the llm_sandbox environment up")
+    parser.add_argument("--check", action="store_true", help="diagnostics only")
+    parser.add_argument("--reset", action="store_true", help="ignore setup.json")
+    parser.add_argument("--model", help="path to .gguf or a model name")
+    parser.add_argument("--port", type=int, help="llama-server port")
+    parser.add_argument("--ctx", type=int, help="context size")
+    parser.add_argument("--device", type=int, help="CUDA device index")
+    parser.add_argument("--llama", help="path to llama-server.exe or a folder")
+    parser.add_argument("--llama-tag", help="llama.cpp build tag (for example b7075)")
+    parser.add_argument("--no-start", action="store_true", help="do not start the server")
+    parser.add_argument("--no-smoke", action="store_true", help="skip smoke")
     parser.add_argument("--deep", action="store_true",
-                        help="L2-смоук с реальной LLM + sha256 модели")
+                        help="L2 smoke with the real LLM + model sha256")
     return parser.parse_args()
 
 
 def apply_overrides(cache: Cache, args) -> None:
-    """Флаги переопределяют кеш; запоминаются только успешные значения."""
+    """Flags override the cache; only successfully validated values are stored."""
     global _MODEL_REQUEST
     if args.llama:
         path = normalize_path(args.llama)
@@ -2144,7 +2353,7 @@ def apply_overrides(cache: Cache, args) -> None:
             cache.set("llama_subcmd", None)
             cache.drop("llama_exe_stamp", "llama_flags")
         else:
-            log(f"--llama: не нашёл бинарник по пути {args.llama}", "WARN")
+            log(f"--llama: no binary at {args.llama}", "WARN")
     if args.llama_tag:
         cache.set("llama_tag", args.llama_tag)
     if args.model:
@@ -2172,7 +2381,7 @@ def main() -> int:
                     if _PHASE_STATUS.get(dep) in ("fail", "skip", "todo")]
         if blockers:
             log(f"=== phase: {name} ===")
-            warn(f"{name} пропущена: сначала должна отработать {', '.join(blockers)}")
+            warn(f"{name} skipped: {', '.join(blockers)} must run first")
             _PHASE_STATUS[name] = "skip"
             log("[skip ] " + name)
             continue
@@ -2189,20 +2398,20 @@ def main() -> int:
         elif status == "todo":
             todos += 1
         if args.check:
-            continue                                # --check ничего не пишет на диск
+            continue                                # --check writes nothing to disk
         try:
             cache.save()
         except OSError as exc:
-            log(f"кеш не сохранён: {exc}", "ERROR")
+            log(f"cache not saved: {exc}", "ERROR")
 
     if args.check:
-        log(f"--check: сломано {failures}, не настроено {todos}, "
-            f"пропущено {sum(1 for v in _PHASE_STATUS.values() if v == 'skip')}")
+        log(f"--check: broken {failures}, not configured {todos}, "
+            f"skipped {sum(1 for v in _PHASE_STATUS.values() if v == 'skip')}")
         return 1 if (failures or todos) else 0
     if failures:
-        log(f"setup done: {failures} проваленных фаз")
+        log(f"setup done: {failures} failed phases")
         return 1
-    log("setup done: всё зелёное")
+    log("setup done: all green")
     return 2 if _WARNINGS else 0
 
 

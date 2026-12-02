@@ -1,6 +1,7 @@
-"""Проверки чистых функций setup.py. Запускается без docker и без сервера."""
+"""Pure-function checks for setup.py. Runs without docker and without a server."""
 import importlib.util
 import json
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -17,7 +18,7 @@ failures = []
 
 def check(name, condition, detail=""):
     status = "ok  " if condition else "FAIL"
-    print(f"[{status}] {name}{(' — ' + str(detail)) if detail else ''}")
+    print(f"[{status}] {name}{(' - ' + str(detail)) if detail else ''}")
     if not condition:
         failures.append(name)
 
@@ -39,41 +40,46 @@ if GEMMA.is_file():
           meta and meta["ctx_train"])
     check("gguf: block_count=42", meta and meta["block_count"] == 42,
           meta and meta["block_count"])
-    check("gguf: есть chat_template", bool(meta and meta["has_chat_template"]))
+    check("gguf: chat_template present", bool(meta and meta["has_chat_template"]))
     weights = GEMMA.stat().st_size // setup.MIB
     plan = setup.plan_context(meta, weights, 6283)
-    check("context: gemma4@5238MiB не влезает", plan["ctx_max"] < setup.MIN_CTX,
+    check("context: gemma4@5238MiB does not fit", plan["ctx_max"] < setup.MIN_CTX,
           f"ctx_max={plan['ctx_max']} reason={plan['reason'][:60]}")
-    check("context: gemma4 KV = 16 KiB/токен", abs(plan["per_token_kib"] - 16) < 0.01,
+    check("context: gemma4 KV = 16 KiB/token", abs(plan["per_token_kib"] - 16) < 0.01,
           plan["per_token_kib"])
     plan2 = setup.plan_context(meta, 4362, 6283)
-    check("context: Q4_0 4362MiB влезает (36-40k)",
+    check("context: Q4_0 4362MiB fits (36-40k)",
           36_000 <= plan2["ctx_max"] <= 40_000, f"ctx_max={plan2['ctx_max']}")
     plan3 = setup.plan_context(meta, 4362, 7900)
-    check("context: Q4_0 на 7900MiB — 128k?", plan3["ctx_max"] >= 126_976,
+    check("context: Q4_0 on 7900MiB -> 128k?", plan3["ctx_max"] >= 126_976,
           f"ctx_max={plan3['ctx_max']}")
 else:
-    print("[skip] ollama gemma4 blob не найден")
+    print("[skip] ollama gemma4 blob not found")
 
-check("gguf: мусорный файл -> None",
+check("gguf: garbage file -> None",
       setup.gguf_meta(Path(setup.__file__)) is None)
 
-# --- порты --------------------------------------------------------------
-ok, why = setup.port_state(8090)
-check("port: 8090 свободен", ok, why)
+# --- ports --------------------------------------------------------------
+# 8090 may be busy with a live llama-server: test a port the OS just handed
+# out as free instead of a fixed one.
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+    probe.bind(("127.0.0.1", 0))
+    free_port = probe.getsockname()[1]
+ok, why = setup.port_state(free_port)
+check(f"port: {free_port} is free", ok, why)
 ok, why = setup.port_state(80)
-check("port: 80 отвергнут", not ok, why)
+check("port: 80 rejected", not ok, why)
 ranges = setup.excluded_port_ranges()
-check("port: netsh-диапазоны прочитаны", isinstance(ranges, list), f"{len(ranges)} шт")
+check("port: netsh ranges parsed", isinstance(ranges, list), f"{len(ranges)} ranges")
 if ranges:
     start, end = ranges[0]
     ok, why = setup.port_state(start)
-    check("port: зарезервированный порт отвергнут", not ok, why)
+    check("port: reserved port rejected", not ok, why)
 
-# --- зеркала и релизы ---------------------------------------------------
+# --- mirrors and releases ------------------------------------------------
 cands = setup.url_candidates(setup.GH_API)
-check("mirror: зеркала подставлены", any("gh-proxy" in c for c in cands), len(cands))
-check("mirror: не-github URL не зеркалится",
+check("mirror: mirrors are added", any("gh-proxy" in c for c in cands), len(cands))
+check("mirror: non-github URL is not mirrored",
       setup.url_candidates("https://huggingface.co/api/x") == ["https://huggingface.co/api/x"])
 
 RELEASE = {"tag_name": "b7075", "assets": [
@@ -84,14 +90,14 @@ RELEASE = {"tag_name": "b7075", "assets": [
     {"name": "ggml-org-llama.cpp-b7075.tar.gz"},
 ]}
 main, cudart, cuda = setup.pick_llama_assets(RELEASE, "b7075")
-check("release: выбрана cuda 12.4", main == "llama-b7075-bin-win-cuda-12.4-x64.zip", main)
-check("release: cudart подобран", cudart == "cudart-llama-bin-win-cuda-12.4-x64.zip", cudart)
-check("release: cuda-тег", cuda == "12.4", cuda)
+check("release: cuda 12.4 selected", main == "llama-b7075-bin-win-cuda-12.4-x64.zip", main)
+check("release: cudart paired", cudart == "cudart-llama-bin-win-cuda-12.4-x64.zip", cudart)
+check("release: cuda tag", cuda == "12.4", cuda)
 main2, cudart2, cuda2 = setup.pick_llama_assets(None, "b7075")
-check("release: без API — закреплённый шаблон",
+check("release: no API -> pinned template",
       main2 == "llama-b7075-bin-win-cuda-12.4-x64.zip" and cudart2, f"{main2} / {cudart2}")
 
-# --- help / команда сервера ---------------------------------------------
+# --- help / server command ----------------------------------------------
 HELP = """usage: llama-server [options]
 
   -m, --model PATH              model path
@@ -108,18 +114,18 @@ HELP = """usage: llama-server [options]
 flags = setup.parse_help_flags(HELP)
 for wanted in ("--jinja", "-fa", "-c", "-np", "--no-mmproj", "--cache-ram",
                "--reasoning-budget", "-ngl", "--host", "--port"):
-    check(f"help: найден {wanted}", wanted in flags)
+    check(f"help: {wanted} found", wanted in flags)
 
 cache = fake_cache(llama_exe=r"C:\llama\llama-server.exe", llama_subcmd=None,
                    model_path=r"C:\m\model.gguf", llama_flags=sorted(flags),
                    ram_total_mib=16384)
 cmd = setup.build_server_cmd(cache, 32768, 8090)
 joined = " ".join(cmd)
-check("cmd: --jinja всегда", "--jinja" in joined)
-check("cmd: контекст передан", "-c 32768" in joined or "--ctx-size 32768" in joined)
+check("cmd: --jinja always", "--jinja" in joined)
+check("cmd: context passed", "-c 32768" in joined or "--ctx-size 32768" in joined)
 check("cmd: host 127.0.0.1", "--host 127.0.0.1" in joined)
-check("cmd: cache-ram на 16 ГБ", "--cache-ram 2048" in joined)
-check("cmd: reasoning заглушён", "--reasoning-budget 0" in joined)
+check("cmd: cache-ram on 16 GB", "--cache-ram 2048" in joined)
+check("cmd: reasoning muted", "--reasoning-budget 0" in joined)
 check("cmd: -fa on", "-fa on" in joined)
 check("cmd: -ngl 999", "-ngl 999" in joined)
 
@@ -128,20 +134,20 @@ cache2 = fake_cache(llama_exe="x", llama_subcmd=None, model_path="m",
                     llama_flags=sorted(poor_flags), ram_total_mib=16384)
 cmd2 = setup.build_server_cmd(cache2, 8192, 8090)
 joined2 = " ".join(cmd2)
-check("cmd: без --no-mmproj в сборке — не добавляем", "--no-mmproj" not in joined2)
-check("cmd: без -fa в сборке — не добавляем", "-fa" not in joined2)
-check("cmd: без --cache-ram в сборке — не добавляем", "--cache-ram" not in joined2)
-check("flags: нет --jinja -> провал", setup.llama_flags_ok(["x"], {"-c", "--host", "--port"},
-                                                            fake_cache()) is False)
+check("cmd: no --no-mmproj in build -> not added", "--no-mmproj" not in joined2)
+check("cmd: no -fa in build -> not added", "-fa" not in joined2)
+check("cmd: no --cache-ram in build -> not added", "--cache-ram" not in joined2)
+check("flags: no --jinja -> fail", setup.llama_flags_ok(
+    ["x"], {"-c", "--host", "--port"}, fake_cache()) is False)
 
-# --- прочее -------------------------------------------------------------
-check("path: нормализация слэшей",
+# --- misc ---------------------------------------------------------------
+check("path: slash normalisation",
       setup._norm_path(r"C:\Mod els\a.gguf") == setup._norm_path("c:/mod els/a.gguf"))
-check("ram: определён", setup.ram_total_mib() > 0, setup.ram_total_mib())
-check("gpu: свободная VRAM", setup.gpu_free_mib() > 0, setup.gpu_free_mib())
+check("ram: detected", setup.ram_total_mib() > 0, setup.ram_total_mib())
+check("gpu: free VRAM", setup.gpu_free_mib() > 0, setup.gpu_free_mib())
 
 print()
 if failures:
-    print(f"ПРОВАЛЕНО: {len(failures)} -> {failures}")
+    print(f"FAILED: {len(failures)} -> {failures}")
     sys.exit(1)
-print("все проверки прошли")
+print("all checks passed")

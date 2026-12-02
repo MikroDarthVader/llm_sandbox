@@ -13,3 +13,6 @@ models/
 logs/
 venv/
 llama.cpp/
+.test_tmp/
+.test_tmp_*/
+.tmp/
