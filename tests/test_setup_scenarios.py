@@ -20,8 +20,8 @@ sys.modules["setup_scenarios_mod"] = setup
 spec.loader.exec_module(setup)
 setup._init_console()
 
-WORK = Path(__file__).resolve().parent.parent / f".test_tmp_scen_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
+WORK = Path(__file__).resolve().parent / ".work" / str(os.getpid())
+WORK.mkdir(parents=True, exist_ok=True)
 
 HELP = """usage: llama-server [options]
 

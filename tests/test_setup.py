@@ -209,6 +209,18 @@ check("kv: hybrid estimate yields a positive context",
 check("kv: missing fields are not estimated",
       setup.kv_profile({"arch": "x"})["ok"] is False)
 
+# --- context presets -----------------------------------------------------
+presets = setup.ctx_presets(36864)
+check("ctx presets: fit inside the range and end with its maximum",
+      presets[-1] == 36864 and all(p <= 36864 for p in presets), presets)
+check("ctx presets: never empty, even for a tiny range",
+      setup.ctx_presets(0) == [setup.MIN_CTX], setup.ctx_presets(0))
+check("ctx parse: shorthand and rounding",
+      setup.parse_ctx("20k", 4096) == 20480
+      and setup.parse_ctx("31744", 4096) == 31744
+      and setup.parse_ctx("32000", 4096) == 31744
+      and setup.parse_ctx("junk", 4096) == 4096)
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} -> {failures}")

@@ -75,6 +75,7 @@ _PHASE_STATUS: dict[str, str] = {}
 _WARNINGS: list[str] = []
 _SSL_FALLBACK_USED = False
 _ASK_TRIES = 3
+CTX_PRESETS = (4096, 8192, 16384, 32768, 65536, 131072)
 _MODEL_REQUEST = ""                 # --model NAME (not a path) to search on HF
 
 
@@ -205,6 +206,28 @@ def ask_choice(prompt: str, default: str, choices: tuple[str, ...], *,
             return answer
         log(f"expected one of {choices}", "WARN")
     return default
+
+
+def parse_ctx(raw: str, default: int) -> int:
+    """Context from user input: "32768", "32k", "32000" -> multiple of 1024."""
+    text = str(raw).strip().lower().replace("_", "").replace(" ", "")
+    try:
+        value = int(float(text[:-1]) * 1024) if text.endswith("k") else int(text)
+    except ValueError:
+        return default
+    rounded = max(1024, (value // 1024) * 1024)
+    if rounded != value:
+        warn(f"context {value} rounded down to {rounded}: llama-server needs a "
+             "multiple of 1024")
+    return rounded
+
+
+def ctx_presets(ctx_max: int) -> list[int]:
+    """Ready-made context choices inside what actually fits, smallest first."""
+    picks = [p for p in CTX_PRESETS if p <= ctx_max]
+    if ctx_max >= MIN_CTX and ctx_max not in picks:
+        picks.append(ctx_max)
+    return picks or [MIN_CTX]
 
 
 def run(cmd: list[str], timeout: float = 30, *, input_text: str | None = None,
@@ -2242,14 +2265,18 @@ def phase_context(cache: Cache, args) -> str:
         print(f"    (--check: would take context {default})")
         return "ok"
 
+    presets = ctx_presets(ctx_max) if plan["estimable"] else [default]
+    listing = "  ".join(f"[{i}] {p}" for i, p in enumerate(presets, 1))
     answer = ask("Context length in tokens", str(default),
-                 hint="number - must be a multiple of 1024; too large fails at start",
+                 hint=f"presets  {listing}\n"
+                      "number 1-N - a preset above\n"
+                      "tokens or 20k - your own value, rounded down to 1024",
                  default_note=f"the middle of the fitting range "
                                f"({span}, limited by {plan['limited_by']})")
-    try:
-        chosen = int(answer)
-    except ValueError:
-        chosen = default
+    if answer.strip().isdigit() and 1 <= int(answer) <= len(presets):
+        chosen = presets[int(answer) - 1]
+    else:
+        chosen = parse_ctx(answer, default)
     if plan["estimable"] and chosen > ctx_max:
         if False:
             warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")

@@ -20,8 +20,8 @@ setup._init_console()
 
 # A work directory inside the repository, not in %TEMP%: mkdtemp creates a
 # directory whose DACL only lists the user, and the sandbox token is denied.
-WORK = Path(__file__).resolve().parent.parent / f".test_tmp_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
+WORK = Path(__file__).resolve().parent / ".work" / str(os.getpid())
+WORK.mkdir(parents=True, exist_ok=True)
 _seq = 0
 
 
