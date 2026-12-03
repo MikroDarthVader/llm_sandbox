@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
@@ -75,6 +76,7 @@ _WARNINGS: list[str] = []
 _SSL_FALLBACK_USED = False
 _ASK_TRIES = 3
 _MODEL_REQUEST = ""                 # --model NAME (not a path) to search on HF
+_API_KEY = ""                       # llama-server token; empty = not configured
 
 
 # --------------------------------------------------------------------------- #
@@ -224,7 +226,9 @@ class Cache:
             return
         if path.exists():
             try:
-                self.data = json.loads(path.read_text(encoding="utf-8"))
+                # utf-8-sig: a BOM (PowerShell's `Set-Content -Encoding utf8`)
+                # must not throw the whole machine cache away.
+                self.data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if self.data.get("_version") != CACHE_VERSION:
                     log("cache version mismatch - starting empty", "WARN")
                     self.data = {}
@@ -809,6 +813,48 @@ def kill_pid(pid: int) -> bool:
     return rc == 0
 
 
+def pid_on_port(port: int) -> int | None:
+    """PID listening on *port* (TCP), from netstat -ano. None = unknown."""
+    if sys.platform != "win32":
+        return None
+    rc, out = run(["netstat", "-ano", "-p", "tcp"], timeout=15)
+    if rc != 0:
+        return None
+    suffix = f":{port}"
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        if not parts[1].endswith(suffix) or parts[3].upper() != "LISTENING":
+            continue
+        try:
+            return int(parts[4])
+        except ValueError:
+            continue
+    return None
+
+
+def recover_api_key(cache: Cache, port: int) -> str:
+    """Read a running llama-server's token from its command line.
+
+    Losing setup.json (--reset or a manual delete) must not start a second
+    server: the first one already holds VRAM and cannot be reused without its
+    token. We started that process ourselves, so its token is in its cmdline.
+    """
+    pid = pid_on_port(port)
+    if not pid:
+        return ""
+    cmdline = proc_cmdline(pid)
+    match = re.search(r"--api-key\s+(\S+)", cmdline) if cmdline else None
+    if not match:
+        return ""
+    key = match.group(1)
+    cache.set("api_key", key)
+    cache.set("server_pid", pid)
+    cache.set("server_cmd", mask_server_cmd(cmdline, key))
+    return key
+
+
 # --------------------------------------------------------------------------- #
 # Phase: python + venv
 # --------------------------------------------------------------------------- #
@@ -933,7 +979,7 @@ def _probe_writable(worlds: Path, python: str, tag: str) -> str:
 
 def _worlds_dir_problem() -> str:
     """Can setup itself write where the worlds live? Empty string = yes."""
-    worlds = REPO_ROOT / "checkpoints"
+    worlds = REPO_ROOT / "worlds"
     try:
         worlds.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -942,16 +988,44 @@ def _worlds_dir_problem() -> str:
     return f"setup cannot write to {worlds}: {problem}" if problem else ""
 
 
-def _venv_worlds_problem(venv_python: Path) -> str:
+def _venv_docker_problem(venv_python: Path, cache: Cache) -> str:
+    """Can this interpreter's children reach the Docker daemon? Empty = yes.
+
+    A Low-integrity venv cannot open the Docker named pipe even when the daemon
+    runs, because Windows gives the child process min(token, file) integrity.
+    Permission denied is conclusive; a stopped daemon is not the venv's fault.
+    """
+    docker = cache.get("docker") or find_docker()
+    if not docker or not Path(str(docker)).exists():
+        return ""
+    code = ("import subprocess,sys\n"
+            "p = subprocess.run(sys.argv[1:], capture_output=True, text=True)\n"
+            "sys.stdout.write((p.stdout or '') + (p.stderr or ''))\n"
+            "sys.exit(p.returncode)\n")
+    rc, out = run([str(venv_python), "-c", code, docker, "version",
+                   "--format", "{{.Server.Version}}"], timeout=40)
+    if rc == 0:
+        return ""
+    lowered = out.lower()
+    if "permission denied" in lowered or "access is denied" in lowered:
+        return "venv cannot reach the Docker named pipe (permission denied)"
+    return ""                       # daemon down or another cause: not the venv
+
+
+def _venv_worlds_problem(venv_python: Path, cache: Cache) -> str:
     """Why this venv cannot run worlds. Empty string = it can.
 
     Windows creates a process with integrity min(user, file). A venv created
     inside a Low-labelled directory inherits the label, so its python runs as
-    Low and cannot write to normal directories (WinError 5) or reach Docker.
+    Low: it cannot write to Medium directories (WinError 5) and cannot reach
+    Docker. The worlds directory itself inherits Low, so the write probe alone
+    is not enough - the Docker probe is the decisive one.
     """
-    worlds = REPO_ROOT / "checkpoints"
+    worlds = REPO_ROOT / "worlds"
     problem = _probe_writable(worlds, str(venv_python), "venv")
-    return f"venv cannot write to {worlds} ({problem})" if problem else ""
+    if problem:
+        return f"venv cannot write to {worlds} ({problem})"
+    return _venv_docker_problem(venv_python, cache)
 
 
 def phase_python(cache: Cache, args) -> str:
@@ -990,7 +1064,7 @@ def phase_python(cache: Cache, args) -> str:
             if dir_problem:
                 log(dir_problem, "ERROR")
                 return "fail"
-            problem = "" if args.check else _venv_worlds_problem(venv_python)
+            problem = "" if args.check else _venv_worlds_problem(venv_python, cache)
             if problem and not cache.get("venv_unusable"):
                 warn(f"{problem}; recreating the venv")
                 shutil.rmtree(VENV_DIR, ignore_errors=True)
@@ -1034,7 +1108,7 @@ def phase_python(cache: Cache, args) -> str:
     if dir_problem:
         log(dir_problem, "ERROR")
         return "fail"
-    problem = _venv_worlds_problem(venv_python)
+    problem = _venv_worlds_problem(venv_python, cache)
     if problem:
         warn(f"{problem}; worlds will run on system python ({sys.executable}). "
              "Most likely the repository directory is Low-labelled (the sandbox "
@@ -1679,7 +1753,42 @@ def _store_model(cache: Cache, record: dict) -> None:
 # Phase: port
 # --------------------------------------------------------------------------- #
 
+def _recover_keyed_server(cache: Cache, port: int) -> str:
+    """If a token-protected llama-server listens on *port*, recover its token.
+
+    Without setup.json a keyed server answers 401, which would otherwise look
+    like "port busy by something foreign" and lead to a second server fighting
+    for VRAM. We started that process, so its token is in its command line.
+    """
+    status, _, _ = _http_json(port, "/v1/models", timeout=2, auth=False)
+    if status not in (401, 403):
+        return ""
+    return recover_api_key(cache, port)
+
+
+def _ensure_server_key(cache: Cache, port: int) -> str:
+    """Set _API_KEY to a token the live server accepts, if it has one.
+
+    /health is public, so "the server is up" does not mean our token is right.
+    A stored token that the server rejects (or no token at all while the server
+    is keyed) is recovered from the server's own command line first.
+    """
+    global _API_KEY
+    key = str(cache.get("api_key") or "")
+    if key:
+        auth, _ = server_auth_state(port)
+        if auth in ("keyed", "open"):
+            _API_KEY = key
+            return key
+    recovered = _recover_keyed_server(cache, port)
+    if recovered:
+        _API_KEY = recovered
+        return recovered
+    return key
+
+
 def phase_port(cache: Cache, args) -> str:
+    global _API_KEY
     status = "ok"
     cached = cache.get("port")
 
@@ -1697,8 +1806,19 @@ def phase_port(cache: Cache, args) -> str:
         health = server_health(int(cached), timeout=2)
         if ok or health[0] in ("ok", "loading"):
             cache.set("port", int(cached))
+            if health[0] == "ok":
+                key = _ensure_server_key(cache, int(cached))
+                if key and not cache.get("api_key"):
+                    cache.set("api_key", key)
             log(f"port: {cached} ({why})")
             return "ok"
+        key = _recover_keyed_server(cache, int(cached))
+        if key:
+            _API_KEY = key
+            cache.set("port", int(cached))
+            log(f"port: {cached} (a keyed llama-server is running - token "
+                "recovered from its command line)")
+            return "fixed"
         log(f"cached port {cached} is no longer usable: {why}", "WARN")
         status = "fixed"
 
@@ -1709,11 +1829,40 @@ def phase_port(cache: Cache, args) -> str:
         for candidate in PORT_CANDIDATES:
             if server_health(candidate, timeout=1)[0] != "ok":
                 continue
+            key = _ensure_server_key(cache, candidate)
             if server_model_matches(candidate, model_path):
                 cache.set("port", candidate)
+                if key and not cache.get("api_key"):
+                    cache.set("api_key", key)
                 log(f"port: {candidate} (a server with this model is already "
                     "running - reusing it)")
                 return "fixed"
+    # Same when setup.json was lost: the live server is keyed, so a tokenless
+    # health probe sees "foreign". Recover the token instead of starting a
+    # duplicate that cannot fit into VRAM.
+    foreign_ports: list[int] = []
+    for candidate in PORT_CANDIDATES:
+        if server_health(candidate, timeout=1)[0] != "foreign":
+            continue
+        key = _recover_keyed_server(cache, candidate)
+        if not key:
+            foreign_ports.append(candidate)
+            continue
+        if model_path and not server_model_matches(candidate, model_path):
+            log(f"port {candidate} runs a DIFFERENT model with the recovered "
+                "token - stop it before starting another server", "ERROR")
+            return "fail"
+        _API_KEY = key
+        cache.set("port", candidate)
+        log(f"port: {candidate} (a keyed llama-server is running - token "
+            "recovered from its command line)")
+        return "fixed"
+    if foreign_ports:
+        log(f"a server that requires an api key is already listening on "
+            f"{foreign_ports} but its token cannot be recovered; stop it "
+            "(taskkill /PID ... /F) or restore setup.json - a second server "
+            "must not be started", "ERROR")
+        return "fail"
 
     candidates = list(PORT_CANDIDATES)
     picked = next((p for p in candidates if port_state(p)[0]), None)
@@ -1864,15 +2013,21 @@ def _smaller_model_hint(weights_mib: int) -> str:
 
 def _http_json(port: int, path: str, *, method: str = "GET",
                payload: dict | None = None,
-               timeout: float = 2.0) -> tuple[int, dict | None, str]:
+               timeout: float = 2.0,
+               auth: bool = True) -> tuple[int, dict | None, str]:
     """(status, parsed JSON, error); status 0 means the request itself failed.
 
     The single place that talks to llama-server: health, props and both probes
-    go through it.
+    go through it. Every call carries the server token unless auth=False; that
+    is used only to prove an unauthenticated caller gets rejected (isolation).
     """
     import http.client
     body = json.dumps(payload) if payload is not None else None
-    headers = {"Content-Type": "application/json"} if body else {}
+    headers: dict[str, str] = {}
+    if body:
+        headers["Content-Type"] = "application/json"
+    if auth and _API_KEY:
+        headers["Authorization"] = f"Bearer {_API_KEY}"
     try:
         conn = http.client.HTTPConnection(LLAMA_HOST, port, timeout=timeout)
         conn.request(method, path, body=body, headers=headers)
@@ -1929,6 +2084,26 @@ def server_model_matches(port: int, model_path: str) -> bool:
     return False
 
 
+def server_auth_state(port: int) -> tuple[str, str]:
+    """Does this server enforce the api key? keyed | open | wrong-key | unknown.
+
+    A request without the token must fail: on Docker Desktop the container
+    reaches the host loopback through host.docker.internal, so a keyless server
+    lets an agent call the LLM directly and bypass its turn budget.
+    """
+    status, _, error = _http_json(port, "/v1/models", timeout=3, auth=False)
+    if status == 0:
+        return "unknown", error
+    if status == 200:
+        return "open", "HTTP 200 without a token"
+    if status not in (401, 403):
+        return "unknown", f"HTTP {status}"
+    status, _, error = _http_json(port, "/v1/models", timeout=3, auth=True)
+    if status == 200:
+        return "keyed", ""
+    return "wrong-key", f"HTTP {status} with the stored key"
+
+
 def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     exe = cache.get("llama_exe")
     sub = cache.get("llama_subcmd")
@@ -1948,6 +2123,8 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
         cmd += ["--no-mmproj"]
     if "--cache-ram" in flags and (cache.get("ram_total_mib") or 32768) <= 16384:
         cmd += ["--cache-ram", "2048"]
+    if cache.get("api_key") and "--api-key" in flags:
+        cmd += ["--api-key", str(cache.get("api_key"))]
     if "--reasoning-budget" in flags:
         cmd += ["--reasoning-budget", "0"]
     elif "--reasoning" in flags:
@@ -1957,16 +2134,36 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     return cmd
 
 
+def mask_server_cmd(text: str, key: str) -> str:
+    """Strip the api key from a stored/printed command line."""
+    return text.replace(key, "***") if key and text and key in text else text
+
+
+def mask_cmd(cmd: list[str]) -> str:
+    """Command line with the api key hidden: logs and setup.json must not leak it."""
+    masked: list[str] = []
+    hide = False
+    for part in cmd:
+        if hide:
+            masked.append("***")
+            hide = False
+        else:
+            masked.append(part)
+            hide = part == "--api-key"
+    return " ".join(masked)
+
+
 def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
     LOGS_DIR.mkdir(exist_ok=True)
     flags_detached = 0
     if sys.platform == "win32":
         flags_detached = 0x00000008 | 0x00000200    # DETACHED | NEW_PROCESS_GROUP
-    log(f"starting: {' '.join(cmd)}")
+    shown = mask_cmd(cmd)
+    log(f"starting: {shown}")
     exe_dir = Path(cmd[0]).resolve().parent
     try:
         with LLAMA_LOG.open("a", encoding="utf-8") as out:
-            out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n")
+            out.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} {shown}\n")
             out.flush()
             proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL,
@@ -1977,7 +2174,7 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
         return False
     cache.set("server_pid", proc.pid)
     cache.set("server_started_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
-    cache.set("server_cmd", " ".join(cmd))
+    cache.set("server_cmd", shown)
 
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
@@ -2020,7 +2217,7 @@ def _explain_server_crash() -> None:
             "ERROR")
 
 
-def probe_chat(port: int) -> tuple[bool, str, dict]:
+def _probe_chat_once(port: int) -> tuple[bool, str, dict]:
     payload = {
         "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
         "max_tokens": 16, "stream": False, "cache_prompt": True,
@@ -2040,7 +2237,17 @@ def probe_chat(port: int) -> tuple[bool, str, dict]:
     return bool(stats["text"]), stats["text"][:80] or "(empty)", stats
 
 
-def probe_tools(port: int) -> tuple[bool, str]:
+def probe_chat(port: int, attempts: int = 3) -> tuple[bool, str, dict]:
+    """The model is stochastic: retry a silent answer before failing the phase."""
+    detail, stats = "", {"reasoning": 0, "text": ""}
+    for _ in range(max(1, attempts)):
+        ok, detail, stats = _probe_chat_once(port)
+        if ok:
+            return True, detail, stats
+    return False, detail, stats
+
+
+def _probe_tools_once(port: int) -> tuple[bool, str]:
     payload = {
         "messages": [{"role": "user", "content": "Call the ping tool with value=pong."}],
         "tools": [{"type": "function", "function": {
@@ -2064,31 +2271,92 @@ def probe_tools(port: int) -> tuple[bool, str]:
     return False, (message.get("content") or "")[:80]
 
 
+def probe_tools(port: int, attempts: int = 3) -> tuple[bool, str]:
+    """Tool calling is stochastic: one silent answer is not a broken build."""
+    detail = ""
+    for _ in range(max(1, attempts)):
+        ok, detail = _probe_tools_once(port)
+        if ok:
+            return True, detail
+    return False, detail
+
+
+def _stop_our_server(cache: Cache, port: int) -> bool:
+    """Kill the llama-server we started earlier and wait for the port to free."""
+    pid = cache.get("server_pid")
+    if not (pid and is_our_llama(int(pid), port)):
+        log("the process on this port is foreign - not killing it. Stop it "
+            "manually or change the port", "ERROR")
+        return False
+    listening = pid_on_port(port)
+    if listening is not None and listening != int(pid):
+        log(f"port {port} is actually held by pid {listening}, not by the cached "
+            f"pid {pid} - not killing anything", "ERROR")
+        return False
+    kill_pid(int(pid))
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if port_state(port)[0]:
+            return True
+        time.sleep(0.5)
+    log("the port is still busy after the server was stopped", "ERROR")
+    return False
+
+
 def phase_server(cache: Cache, args) -> str:
+    global _API_KEY
     port = int(cache.get("port") or 8090)
     model_path = cache.get("model_path") or ""
     ctx = int(cache.get("ctx") or DEFAULT_CTX)
-    state, _ = server_health(port)
 
+    # /health is public, so a live server may be keyed even when setup.json is
+    # not. Never generate a second token next to a running server: recover it.
+    key = str(cache.get("api_key") or "")
+    if not key:
+        key = _recover_keyed_server(cache, port)
+        if key:
+            cache.set("api_key", key)
+            log("api key: recovered from the running server")
+    if not key:
+        key = secrets.token_hex(16)
+        cache.set("api_key", key)
+        log("api key: generated and stored in setup.json")
+    _API_KEY = key
+    if "--api-key" not in set(cache.get("llama_flags") or []):
+        log("this llama.cpp build has no --api-key - isolation cannot be "
+            "enforced", "WARN")
+
+    state, _ = server_health(port)
     if state == "ok":
-        if model_path and server_model_matches(port, model_path):
-            log(f"a server with the right model is already running on port {port} "
-                "- reusing it")
-            cache.set("server_cmd", cache.get("server_cmd") or "")
-            return "ok"
-        log(f"port {port} serves a DIFFERENT model", "WARN")
-        if args.no_start or args.check:
-            return "fail"
-        answer = ask_choice("Restart it? (y=restart / n=another port)", "y", ("y", "n"))
-        if answer != "y":
-            return "fail"
-        pid = cache.get("server_pid")
-        if pid and is_our_llama(int(pid), port):
-            kill_pid(int(pid))
+        if not (model_path and server_model_matches(port, model_path)):
+            log(f"port {port} serves a DIFFERENT model", "WARN")
+            if args.no_start or args.check:
+                return "fail"
+            if ask_choice("Restart it? (y=restart / n=another port)", "y",
+                          ("y", "n")) != "y":
+                return "fail"
+            if not _stop_our_server(cache, port):
+                return "fail"
         else:
-            log("this is a foreign process - not killing it. Stop it manually or "
-                "change the port", "ERROR")
-            return "fail"
+            auth, why = server_auth_state(port)
+            if auth == "keyed":
+                log(f"a server with the right model and api key is already "
+                    f"running on port {port} - reusing it")
+                cache.set("server_cmd",
+                          mask_server_cmd(cache.get("server_cmd") or "", key))
+                cache.set("api_auth", auth)
+                return "ok"
+            if auth == "wrong-key":
+                log(f"port {port} runs a llama-server with a DIFFERENT api key "
+                    f"({why}) - restarting it with the stored key", "WARN")
+            else:
+                log(f"port {port} serves the right model but is not protected "
+                    f"({auth}: {why}) - restarting it with authentication", "WARN")
+            if args.no_start or args.check:
+                return "fail"
+            if not _stop_our_server(cache, port):
+                return "fail"
+        state = "refused"
     elif state == "loading":
         log("the server is starting, waiting up to 120s")
         deadline = time.monotonic() + 120
@@ -2127,6 +2395,16 @@ def phase_server(cache: Cache, args) -> str:
     else:
         log(f"P2 tools: ok ({tool_detail})")
 
+    auth, why = server_auth_state(port)
+    cache.set("api_auth", auth)
+    if auth == "keyed":
+        log("authentication: unauthenticated calls are rejected (HTTP 401)")
+    elif auth == "open":
+        warn(f"ISOLATION: the server answers without a token ({why}); the container "
+             "can call the LLM directly and bypass the turn budget")
+    else:
+        warn(f"could not verify the server authentication ({auth}: {why})")
+
     if chat_stats["reasoning"]:
         warn("P3: the model emits reasoning_content. It is logged as a separate "
              "event and kept in the turn context, otherwise prefill starts from "
@@ -2157,6 +2435,42 @@ def world_env(target: Path, cache: Cache) -> dict:
     return env
 
 
+CONTAINER_LLM_PROBE = (
+    "exec 3<>/dev/tcp/host.docker.internal/{port} || exit 3\n"
+    "printf 'GET /v1/models HTTP/1.0\\r\\nHost: host.docker.internal\\r\\n\\r\\n' >&3\n"
+    "IFS= read -r -t 5 line <&3 || exit 4\n"
+    'echo "$line"\n'
+)
+
+
+def probe_container_llm(docker: str, container: str, port: int) -> tuple[str, str]:
+    """Can the sandbox container use the LLM API? reachable | blocked | unknown.
+
+    A bare TCP connect is not enough: Docker Desktop maps host.docker.internal
+    onto the host loopback. A 2xx answer without the token means an agent can
+    bypass its budget; 401/403 (or a closed port) means isolation holds.
+
+    Fail closed: only an observed 2xx, an observed 401/403, or a refused TCP
+    connection may decide the verdict. Every other outcome - docker exec failed,
+    bash missing, the container is gone, or the request connected but produced
+    no HTTP status line - is "unknown" and is reported as a warning. Trusting
+    rc != 0 as "blocked" would repeat the exact bug this probe exists to catch.
+    """
+    rc, out = run([docker, "exec", container, "bash", "-c",
+                   CONTAINER_LLM_PROBE.format(port=int(port))], timeout=30)
+    if rc == 3:                            # the script's own "connect failed"
+        return "blocked", (out[:120] or "the container cannot reach the port")
+    if rc != 0:                            # docker exec itself failed / no bash
+        return "unknown", (out[:160] or f"rc={rc}")
+    line = out.strip().splitlines()[-1] if out.strip() else ""
+    padded = f" {line} "
+    if " 200 " in padded or " 201 " in padded:
+        return "reachable", line
+    if " 401 " in padded or " 403 " in padded:
+        return "blocked", line
+    return "unknown", (line or out[:120])
+
+
 def phase_smoke(cache: Cache, args) -> str:
     docker = docker_exe(cache)
     if not cache.get("docker"):
@@ -2181,7 +2495,7 @@ def phase_smoke(cache: Cache, args) -> str:
         log("--check: L2 not started", "WARN")
         return "fail"
 
-    target = REPO_ROOT / "checkpoints" / "setup_smoke"
+    target = REPO_ROOT / "worlds" / "setup_smoke"
     if target.exists():
         shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True)
@@ -2194,14 +2508,22 @@ def phase_smoke(cache: Cache, args) -> str:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
     cfg = json.loads((target / "cfg.json").read_text(encoding="utf-8"))
-    cfg.update({"agent_type": "llm", "rounds": 1})
-    cfg["agents"] = [{"name": "Smoke", "behavior": "fast"}]
+    cfg.update({"rounds": 1})
+    cfg["agents"] = [{"name": "Smoke"}]
     cfg["budget"]["total_pool_s"] = 20.0
     (target / "cfg.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
                                      encoding="utf-8")
     runner_python = world_python(cache)
     if cache.get("venv_unusable"):
-        log("L2: the venv cannot write worlds - running on system python")
+        log("L2: the venv cannot run worlds - running on system python")
+    elif Path(runner_python).resolve() == venv_python_path().resolve():
+        # Docker may have been down when phase_python ran (it runs first), so
+        # the decisive probe happens here, with the daemon already up.
+        problem = _venv_docker_problem(Path(runner_python), cache)
+        if problem:
+            warn(f"{problem}; the L2 smoke runs on system python")
+            cache.set("venv_unusable", problem[:200])
+            runner_python = sys.executable
     log(f"L2: docker={docker} (PATH gives {shutil.which('docker') or '-'})")
     env = world_env(target, cache)
     log(f"L2: one round in {target}")
@@ -2223,8 +2545,8 @@ def phase_smoke(cache: Cache, args) -> str:
         log_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
     events = {json.loads(line).get("event") for line in log_lines if line.strip()}
     container = f"sbx-{target.name}"
-    probe = run([docker, "exec", container, "timeout", "2", "bash", "-c",
-                 f"</dev/tcp/host.docker.internal/{cache.get('port')}"], timeout=30)
+    reach, reach_detail = probe_container_llm(docker, container,
+                                              int(cache.get("port") or 0))
     run([docker, "compose", "-f", str(target / "docker-compose.yml"), "down",
          "--remove-orphans"], timeout=120, env=world_env(target, cache))
     if rc != 0:
@@ -2233,10 +2555,14 @@ def phase_smoke(cache: Cache, args) -> str:
     if not {"gen", "tool"} <= events:
         log(f"L2: the log has no gen/tool, events: {sorted(events)}", "ERROR")
         return "fail"
-    if probe[0] == 0:
-        warn(f"ISOLATION: the container reaches the LLM on port "
-             f"{cache.get('port')} - an agent can bypass the budget")
-    log("L2: gen and tool present, isolation holds")
+    if reach == "reachable":
+        warn(f"ISOLATION: the container got a 2xx from the LLM on port "
+             f"{cache.get('port')} ({reach_detail}) - an agent can bypass the budget")
+    elif reach == "blocked":
+        log(f"L2: isolation holds ({reach_detail or 'the container cannot use the LLM'})")
+    else:
+        warn(f"isolation not verified: {reach_detail}")
+    log("L2: gen and tool present")
     cache.set("smoke_level", "L2")
     cache.set("smoke_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
     cache.set("smoke_fingerprint", "|".join(str(cache.get(k)) for k in (
@@ -2271,8 +2597,7 @@ def phase_report(cache: Cache, args) -> str:
     print("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
           "\n  fail - broken   skip - not checked: a dependency is not ready")
 
-    free = gpu_free_mib()
-    total = gpu_total_mib()
+    free, total = gpu_usage_mib()       # one nvidia-smi call, measured now
     port = int(cache.get("port") or 0)
     server_up = bool(cache.get("server_pid")) and bool(port) \
         and server_health(port)[0] == "ok"
@@ -2289,9 +2614,9 @@ def phase_report(cache: Cache, args) -> str:
         print(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
         print(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
     print("\n  next:")
-    print("    python deploy.py            # snapshot the current environment "
-          "into checkpoints/")
-    print("    python run.py               # one run in the fresh snapshot")
+    print("    python deploy.py <name>     # snapshot the environment into "
+          "worlds/<name>")
+    print("    cd worlds/<name> && python run.py   # one run in that world")
     if _WARNINGS:
         print(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
     return "ok"
@@ -2367,12 +2692,14 @@ def apply_overrides(cache: Cache, args) -> None:
 
 
 def main() -> int:
+    global _API_KEY
     _init_console()
     args = parse_args()
     LOGS_DIR.mkdir(exist_ok=True)
     log(f"setup start: repo={REPO_ROOT} {' '.join(sys.argv[1:])}".strip())
     cache = Cache(SETUP_JSON, reset=args.reset)
     apply_overrides(cache, args)
+    _API_KEY = str(cache.get("api_key") or "")
 
     failures = 0
     todos = 0

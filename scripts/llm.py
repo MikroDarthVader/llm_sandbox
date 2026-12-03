@@ -8,8 +8,9 @@ import time
 
 
 class LLMClient:
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, api_key: str = ""):
         self.host, self.port = host, port
+        self.api_key = api_key
 
     def chat(self, messages, clock, max_tokens=400, sampling=None,
              on_piece=None, tools=None):
@@ -26,19 +27,26 @@ class LLMClient:
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
-        stats = {"tokens": 0, "reasoning": 0, "aborted": False, "ttft_s": None,
-                 "tool_calls": [], "finish": None}
+        stats = {"tokens": 0, "reasoning": 0, "reasoning_text": "", "aborted": False,
+                 "ttft_s": None, "tool_calls": [], "finish": None}
         text = []
+        reason = []
         tcalls = []
         conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
         try:
             conn.request("POST", "/v1/chat/completions",
-                         body=json.dumps(body),
-                         headers={"Content-Type": "application/json"})
+                         body=json.dumps(body), headers=headers)
             resp = conn.getresponse()
             if resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status}: {resp.read()[:200]!r}")
+                detail = resp.read()[:200]
+                hint = (" - the world predates api-key auth: re-deploy it so its "
+                        "setup.json carries the llama-server token"
+                        if resp.status in (401, 403) else "")
+                raise RuntimeError(f"HTTP {resp.status}: {detail!r}{hint}")
             t0 = time.monotonic()
             while True:
                 left = clock.remaining()
@@ -71,6 +79,7 @@ class LLMClient:
                     stats["ttft_s"] = time.monotonic() - t0
                 if rpiece:
                     stats["reasoning"] += 1
+                    reason.append(rpiece)
                 if piece:
                     stats["tokens"] += 1          # ~1 token per SSE chunk
                     text.append(piece)
@@ -96,4 +105,5 @@ class LLMClient:
             if not tc["id"]:
                 tc["id"] = f"call_{i}"
         stats["tool_calls"] = [tc for tc in tcalls if tc["function"]["name"]]
+        stats["reasoning_text"] = "".join(reason)
         return "".join(text), stats

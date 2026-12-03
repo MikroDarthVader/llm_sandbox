@@ -140,6 +140,28 @@ check("cmd: no --cache-ram in build -> not added", "--cache-ram" not in joined2)
 check("flags: no --jinja -> fail", setup.llama_flags_ok(
     ["x"], {"-c", "--host", "--port"}, fake_cache()) is False)
 
+# The api-key is what keeps the sandbox container out of the LLM.
+key_flags = {"-c", "--host", "--port", "--api-key"}
+cache3 = fake_cache(llama_exe="x", llama_subcmd=None, model_path="m",
+                    llama_flags=sorted(key_flags), ram_total_mib=16384,
+                    api_key="deadbeef")
+joined3 = " ".join(setup.build_server_cmd(cache3, 8192, 8090))
+check("cmd: --api-key passed when supported and set",
+      "--api-key deadbeef" in joined3, joined3)
+cache4 = fake_cache(llama_exe="x", llama_subcmd=None, model_path="m",
+                    llama_flags=sorted(poor_flags), ram_total_mib=16384,
+                    api_key="deadbeef")
+joined4 = " ".join(setup.build_server_cmd(cache4, 8192, 8090))
+check("cmd: api key not passed to a build without --api-key",
+      "--api-key" not in joined4, joined4)
+check("log: the api key is masked in the command line",
+      setup.mask_cmd(["llama.exe", "serve", "--api-key", "deadbeef", "-c", "8"])
+      == "llama.exe serve --api-key *** -c 8",
+      setup.mask_cmd(["llama.exe", "serve", "--api-key", "deadbeef"]))
+check("log: a stored command line has its api key masked",
+      setup.mask_server_cmd("x --api-key deadbeef -c 8", "deadbeef")
+      == "x --api-key *** -c 8")
+
 # --- misc ---------------------------------------------------------------
 check("path: slash normalisation",
       setup._norm_path(r"C:\Mod els\a.gguf") == setup._norm_path("c:/mod els/a.gguf"))

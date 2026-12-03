@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import json
-import random
 import signal
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
-from agents import StubAgent
 from core import AgentState, WorldState
 from round import run_round
 
@@ -58,6 +56,11 @@ class Logger:
         print(p, end="", flush=True)
         self._buf.setdefault(name, []).append(p)
 
+    def reasoning(self, name, text):
+        """Hidden thinking is its own event: it stays in the turn context, but
+        must not be mixed into the visible `gen` text."""
+        self._j("reasoning", agent=name, text=text)
+
     def generation(self, name, st):
         ttft = f"{st['ttft_s']:.2f}s" if st["ttft_s"] is not None else "-"
         think = f", think {st['reasoning']}" if st.get("reasoning") else ""
@@ -66,6 +69,8 @@ class Logger:
         self._j("gen", agent=name, text="".join(self._buf.pop(name, [])),
                 tokens=st["tokens"], reasoning=st.get("reasoning", 0),
                 ttft_s=st["ttft_s"], aborted=st["aborted"], finish=st.get("finish"))
+        if st.get("reasoning_text"):
+            self.reasoning(name, st["reasoning_text"])
 
     def tool(self, name, tool, args, res):
         cmd = str(args.get("command", args))[:80]
@@ -113,15 +118,21 @@ class Logger:
                   f"{s['timeouts']} timeouts")
 
 
+def _agent_state(entry: dict) -> AgentState:
+    """Tolerate state written by older versions (extra keys are dropped)."""
+    known = {f.name for f in fields(AgentState)}
+    return AgentState(**{k: v for k, v in entry.items() if k in known})
+
+
 def load_world(cfg):
     p = STATE / "world.json"
     if p.is_file():
         d = json.loads(p.read_text(encoding="utf-8"))
         w = WorldState(round=d["round"],
-                       agents=[AgentState(**a) for a in d["agents"]])
+                       agents=[_agent_state(a) for a in d["agents"]])
         print(f"[resume] world.json found: continuing after round {w.round}")
         return w
-    return WorldState(round=0, agents=[AgentState(**a) for a in cfg["agents"]])
+    return WorldState(round=0, agents=[_agent_state(a) for a in cfg["agents"]])
 
 
 def save_world(w):
@@ -182,6 +193,8 @@ def load_cfg() -> dict:
         if machine.get("port"):
             llm["port"] = int(machine["port"])
         llm["host"] = "127.0.0.1"
+        if machine.get("api_key"):
+            llm["api_key"] = str(machine["api_key"])
     return cfg
 
 
@@ -190,22 +203,19 @@ def main():
     log = Logger()
     world = load_world(cfg)
 
-    if cfg.get("agent_type", "stub") == "llm":
-        from llm import LLMClient
-        from agents import LLMAgent
-        client = LLMClient(cfg["llm"]["host"], int(cfg["llm"]["port"]))
-        system = (Path("prompts/base_system.md").read_text(encoding="utf-8")
-                  if Path("prompts/base_system.md").is_file()
-                  else "You are an agent in a shared sandbox. No tools yet. Be brief.")
-        task = (Path("prompts/user_task.md").read_text(encoding="utf-8")
-                if Path("prompts/user_task.md").is_file()
-                else "Write a 5-10 line plan for an RC circuit simulator in Python.")
-        import os
-        container = os.environ.get("CONTAINER_NAME", "")
-        agents = [LLMAgent(s, client, cfg, system, task, container) for s in world.agents]
-    else:
-        stub_rng = random.Random(int(cfg["seed"]))
-        agents = [StubAgent(s, stub_rng, cfg["stub"]) for s in world.agents]
+    from llm import LLMClient
+    from agents import LLMAgent
+    client = LLMClient(cfg["llm"]["host"], int(cfg["llm"]["port"]),
+                       str(cfg["llm"].get("api_key") or ""))
+    system = (Path("prompts/base_system.md").read_text(encoding="utf-8")
+              if Path("prompts/base_system.md").is_file()
+              else "You are an agent in a shared sandbox. No tools yet. Be brief.")
+    task = (Path("prompts/user_task.md").read_text(encoding="utf-8")
+            if Path("prompts/user_task.md").is_file()
+            else "Write a 5-10 line plan for an RC circuit simulator in Python.")
+    import os
+    container = os.environ.get("CONTAINER_NAME", "")
+    agents = [LLMAgent(s, client, cfg, system, task, container) for s in world.agents]
 
     signal.signal(signal.SIGINT, _sigint)
     reports = []
@@ -215,7 +225,7 @@ def main():
             world.round += 1
             bc = load_broadcast(world.round)
             for a in agents:
-                a.broadcast = bc        # StubAgent ignores it
+                a.broadcast = bc        # LLMAgent prepends it to the user message
             if bc:
                 print(f"[broadcast for round {world.round}: {bc[:80]!r}]")
             reports.append(run_round(world, agents, cfg, log))

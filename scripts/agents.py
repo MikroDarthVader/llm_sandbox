@@ -1,20 +1,14 @@
 """Agent implementations.
 
-StubAgent stands in for the real LLM agent so the scheduler can be tested
-without a model, container or tool dispatcher. Three behaviours cover the
-three timing cases that matter:
-
-    fast   - finishes early, leaves budget unused  (round gets shorter)
-    greedy - works until the clock cuts it off     (hard cutoff)
-    idle   - does nothing                          (world still runs)
+Every agent is a real LLM agent. Tests exercise the scheduler through the
+tiny fake agent in tests/test_runtime.py, so no stub implementation ships
+with the project.
 """
 from __future__ import annotations
 
-import random
-import time
 from typing import Protocol
 
-from core import AgentState, TurnClock, TurnResult
+from core import TurnClock, TurnResult
 
 
 class Agent(Protocol):
@@ -23,43 +17,6 @@ class Agent(Protocol):
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult: ...
 
-
-class StubAgent:
-    def __init__(self, state: AgentState, rng: random.Random, stub_cfg: dict):
-        self.name = state.name
-        self.behavior = state.behavior
-        self._rng = rng
-        self._min = float(stub_cfg["action_min_s"])
-        self._max = float(stub_cfg["action_max_s"])
-        self._fast_n = int(stub_cfg["fast_max_actions"])
-
-    def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
-        if self.behavior == "idle":
-            return TurnResult(self.name, clock.budget_s, clock.elapsed(), "done", 0)
-
-        limit = self._fast_n if self.behavior == "fast" else 10**9
-        actions = 0
-
-        while actions < limit:
-            left = clock.remaining()
-            if left <= 0.0:
-                return TurnResult(self.name, clock.budget_s, clock.elapsed(),
-                                  "timeout", actions)
-
-            want = self._rng.uniform(self._min, self._max)
-            if want > left:
-                # Blocking call would overrun the budget: cut mid-flight.
-                time.sleep(left)
-                actions += 1
-                log.action(self.name, actions, left, cut=True)
-                return TurnResult(self.name, clock.budget_s, clock.elapsed(),
-                                  "timeout", actions)
-
-            time.sleep(want)
-            actions += 1
-            log.action(self.name, actions, want)
-
-        return TurnResult(self.name, clock.budget_s, clock.elapsed(), "done", actions)
 
 class LLMAgent:
     """Tool loop: generate -> execute tool calls -> append results -> repeat."""
@@ -126,6 +83,8 @@ class LLMAgent:
                     log.tool(self.name, tc["function"]["name"], args, res)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
                                      "content": json.dumps(res, ensure_ascii=False)})
+                if st.get("reasoning_text"):
+                    log.reasoning(self.name, st["reasoning_text"])
                 continue                          # next generation, append-only
 
             log.generation(self.name, st)
