@@ -178,6 +178,32 @@ templated = setup.pick_llama_assets(None, "b7075", "12.6")[0]
 check("release: template respects the driver (cu12.4, not cu12.6)",
       "cuda-12.4" in templated, templated)
 
+# --- KV estimation for non-gemma architectures ----------------------------
+GEMMA_META = {"arch": "gemma4", "block_count": 42, "head_count_kv": 2,
+              "key_length": 512, "value_length": 512, "sliding_window": 512}
+per_token, overhead, exact = setup.kv_bytes_per_token(GEMMA_META)
+check("kv: gemma4 keeps the measured formula",
+      per_token == 16 * 1024 and overhead == 40 and exact, (per_token, overhead, exact))
+
+HYBRID = {"arch": "qwen35", "block_count": 32, "head_count_kv": 16,
+          "key_length": 256, "value_length": 256,
+          "sliding_window": None, "full_attention_interval": 4}
+per_token, overhead, exact = setup.kv_bytes_per_token(HYBRID)
+check("kv: hybrid keeps full KV on global layers only",
+      per_token == 8 * 2 * 16 * (256 + 256) * 2 and not exact, per_token)
+check("kv: hybrid windowed layers add a fixed overhead", overhead > 0, overhead)
+check("kv: hybrid estimate fits a sensible context",
+      setup.plan_context(HYBRID, 1048, 7000)["ctx_max"] >= setup.MIN_CTX)
+
+SWA_ONLY = {"arch": "lfm3", "block_count": 24, "head_count_kv": 16,
+            "key_length": 128, "value_length": 128, "sliding_window": 256}
+per_token, overhead, exact = setup.kv_bytes_per_token(SWA_ONLY)
+check("kv: unknown sliding pattern counts every layer (upper bound)",
+      per_token == 24 * 2 * 16 * (128 + 128) * 2 and not exact, per_token)
+
+check("kv: missing fields are not estimated",
+      setup.kv_bytes_per_token({"arch": "x"}) == (0.0, 0.0, False))
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} -> {failures}")

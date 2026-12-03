@@ -162,14 +162,21 @@ def show_table(headers: list[str], rows: list[list], aligns: str = "") -> None:
         print("  " + text)
 
 
-def ask(prompt: str, default: str | None = None, *, hint: str = "") -> str:
-    """One contract for every question: title, what the variants mean, what Enter does."""
+def ask(prompt: str, default: str | None = None, *, hint: str = "",
+        default_note: str = "") -> str:
+    """One contract for every question: title, what the variants mean, what Enter does.
+
+    The Enter line is printed once, by this function: hints must not repeat it.
+    """
     print()
     print(paint(f"? {prompt}", "cyan"))
     for row in hint.splitlines():
         print("  " + paint(row, "dim"))
-    print("  " + paint(f"Enter - {default}" if default is not None
-                       else "Enter - nothing, an answer is required", "dim"))
+    if default is not None:
+        shown = f"{default_note} ({default})" if default_note else default
+        print("  " + paint(f"Enter - {shown}", "dim"))
+    else:
+        print("  " + paint("Enter - nothing, an answer is required", "dim"))
     for _ in range(_ASK_TRIES):
         try:
             answer = input(paint("> ", "cyan")).strip()
@@ -858,29 +865,42 @@ def show_vram() -> None:
 def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
     """(bytes per token, constant MiB overhead, whether the math is exact).
 
-    Exact only for gemma4: measured in diff01.md. Hybrid attention (sliding
-    window, linear attention) is not estimated at all.
+    Exact only for gemma4: measured in diff01.md. Other architectures are
+    estimated from GGUF metadata:
+      - a hybrid arch (full_attention_interval) keeps full KV only on its global
+        layers and a bounded window on the rest;
+      - a sliding-window arch without an interval has an unknown pattern, so the
+        estimate counts every layer as full attention. That is an upper bound:
+        better to propose less context than to hit an OOM at start.
     """
     arch = (meta.get("arch") or "").lower()
     if arch.startswith("gemma4"):
         # 4 global layers at 16 KiB/token; SWA layers add a fixed 40 MiB.
         return 16 * 1024.0, 40.0, True
-    if meta.get("full_attention_interval") or meta.get("sliding_window"):
-        return 0.0, 0.0, False          # hybrid attention: the formula does not hold
+
     blocks = meta.get("block_count")
     heads = meta.get("head_count_kv") or meta.get("head_count")
-    klen = meta.get("key_length")
-    vlen = meta.get("value_length")
     if not blocks or not heads:
         return 0.0, 0.0, False
+    klen = meta.get("key_length")
+    vlen = meta.get("value_length")
     if not klen or not vlen:
         embed = meta.get("embedding_length")
         head_count = meta.get("head_count") or heads
         if not embed or not head_count:
             return 0.0, 0.0, False
         klen = vlen = embed / head_count
-    # K and V, fp16, on every layer with KV heads.
-    return 2.0 * blocks * heads * (klen + vlen) * 2.0, 0.0, False
+    per_layer = 2.0 * heads * (klen + vlen) * 2.0        # K and V, fp16
+
+    interval = meta.get("full_attention_interval")
+    if interval and interval > 1:
+        window = meta.get("sliding_window") or 512
+        global_layers = max(1, int(blocks // int(interval)))
+        windowed = max(0, int(blocks) - global_layers)
+        per_token = per_layer * global_layers
+        overhead_mib = per_layer * windowed * float(window) / MIB
+        return per_token, overhead_mib, False
+    return per_layer * blocks, 0.0, False
 
 
 def plan_context(meta: dict, weights_mib: int, free_mib: int,
@@ -2025,9 +2045,8 @@ def phase_port(cache: Cache, args) -> str:
         print(f"    (--check: would take port {picked})")
         return "ok"
 
-    answer = ask(f"Port for llama-server ({port_state(picked)[1]})", str(picked),
-                 hint="number - your own port, 1024..65535, not reserved by Hyper-V\n"
-                      "Enter - the proposed port above")
+    answer = ask("Port for llama-server", str(picked),
+                 hint="number - your own port, 1024..65535, not reserved by Hyper-V")
     try:
         chosen = int(answer)
     except ValueError:
@@ -2142,8 +2161,8 @@ def phase_context(cache: Cache, args) -> str:
         return "ok"
 
     answer = ask("Context length in tokens", str(default),
-                 hint="number - must be a multiple of 1024; too large fails at start\n"
-                      "Enter - the maximum that fits the free VRAM right now")
+                 hint="number - must be a multiple of 1024; too large fails at start",
+                 default_note="the maximum that fits the free VRAM right now")
     try:
         chosen = int(answer)
     except ValueError:
