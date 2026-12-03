@@ -5,9 +5,9 @@ stdlib only: the script runs before a venv exists.
 Phases: python -> docker -> llama -> model -> port -> context -> server -> smoke -> report.
 
     python setup.py            interactive: asks for whatever is missing in setup.json
-    python setup.py --check    diagnostics only, no mutations, no traffic
+    python setup.py --check    diagnostics only: nothing is installed or downloaded,
+                               nothing is written to setup.json
     python setup.py --reset    ignore setup.json
-    python setup.py --deep     full smoke with the real LLM + model sha256
 
 The script never makes important decisions: model, port, context and every
 download are confirmed by a human. There is deliberately no --yes.
@@ -36,7 +36,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 SETUP_JSON = REPO_ROOT / "setup.json"
-CFG_JSON = REPO_ROOT / "cfg.json"
 VENV_DIR = REPO_ROOT / "venv"
 RESOURCES_DIR = REPO_ROOT / "resources"
 MODELS_DIR = RESOURCES_DIR / "models"
@@ -53,6 +52,8 @@ BUFFER_MIB = 1280                   # CUDA graphs + headroom (+817 MiB measured)
 IMAGE = "ubuntu:22.04"
 LLAMA_HOST = "127.0.0.1"
 PORT_CANDIDATES = (8090, 8080, 8091, 8181, 18090)
+DOCKER_EXE_TYPICAL = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
+DOCKER_DESKTOP_TYPICAL = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
 
 GH_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 GH_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
@@ -143,7 +144,7 @@ STEP_INFO = {
     "port": "picks a port for the server",
     "context": "chooses how much context the model gets",
     "server": "starts the server and waits until it answers",
-    "smoke": "checks that the world container can start",
+    "smoke": "checks that docker compose accepts the world config",
     "report": "summarises what changed on this machine",
 }
 
@@ -393,25 +394,31 @@ def url_candidates(url: str) -> list[str]:
     return [url, *(mirror + url for mirror in GH_MIRRORS)]
 
 
+def _candidate_attempts(url: str):
+    """Yield (url, tls_context): direct/mirrors, verified TLS first, then unverified."""
+    for cand in url_candidates(url):
+        for ctx_factory in (_verified_ctx, _unverified_ctx):
+            yield cand, ctx_factory
+
+
 def http_bytes(url: str, *, timeout: float = 60, first: int | None = None,
                progress: bool = False) -> bytes:
     """GET with fallbacks: candidate x (verified TLS, then unverified on cert errors)."""
     errors: list[str] = []
-    for cand in url_candidates(url):
-        for ctx_factory in (_verified_ctx, _unverified_ctx):
-            try:
-                req = urllib.request.Request(cand, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=timeout,
-                                            context=ctx_factory()) as resp:
-                    if first is not None:
-                        return resp.read(first)
-                    return _read_with_progress(resp, progress)
-            except ssl.SSLCertVerificationError as exc:
-                errors.append(f"{cand}: cert ({str(exc)[:60]})")
-                continue
-            except Exception as exc:                # noqa: BLE001
-                errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:60]})")
-                break
+    for cand, ctx_factory in _candidate_attempts(url):
+        try:
+            req = urllib.request.Request(cand, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout,
+                                        context=ctx_factory()) as resp:
+                if first is not None:
+                    return resp.read(first)
+                return _read_with_progress(resp, progress)
+        except ssl.SSLCertVerificationError as exc:
+            errors.append(f"{cand}: cert ({str(exc)[:60]})")
+            continue
+        except Exception as exc:                # noqa: BLE001
+            errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:60]})")
+            break
     raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
 
 
@@ -492,43 +499,48 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
-    for cand in url_candidates(url):
-        for ctx_factory in (_verified_ctx, _unverified_ctx):
-            have = dest.stat().st_size if dest.exists() else 0
-            headers = {"User-Agent": UA}
-            if have:
-                headers["Range"] = f"bytes={have}-"
-                log(f"resuming at {have // MIB} MiB: {dest.name}")
-            try:
-                req = urllib.request.Request(cand, headers=headers)
-                with urllib.request.urlopen(req, timeout=timeout,
-                                            context=ctx_factory()) as resp:
-                    mode = "ab" if (have and resp.status == 206) else "wb"
-                    if mode == "wb":
-                        have = 0
-                    total = have + int(resp.headers.get("Content-Length") or 0)
-                    bar = Progress(dest.name, total) if progress else None
-                    if bar:
-                        bar.update(have, total)
-                    got = have
-                    with dest.open(mode) as fh:
-                        while True:
-                            chunk = resp.read(1 << 20)
-                            if not chunk:
-                                break
-                            fh.write(chunk)
-                            got += len(chunk)
-                            if bar:
-                                bar.update(got)
-                    if bar:
-                        bar.finish(got)
-                    return dest.stat().st_size
-            except ssl.SSLCertVerificationError as exc:
-                errors.append(f"{cand}: cert ({str(exc)[:60]})")
-                continue
-            except Exception as exc:                # noqa: BLE001
-                errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:70]})")
-                break
+    for cand, ctx_factory in _candidate_attempts(url):
+        have = dest.stat().st_size if dest.exists() else 0
+        headers = {"User-Agent": UA}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+            log(f"resuming at {have // MIB} MiB: {dest.name}")
+        try:
+            req = urllib.request.Request(cand, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout,
+                                        context=ctx_factory()) as resp:
+                mode = "ab" if (have and resp.status == 206) else "wb"
+                if mode == "wb":
+                    have = 0
+                total = have + int(resp.headers.get("Content-Length") or 0)
+                bar = Progress(dest.name, total) if progress else None
+                if bar:
+                    bar.update(have, total)
+                got = have
+                with dest.open(mode) as fh:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        got += len(chunk)
+                        if bar:
+                            bar.update(got)
+                if bar:
+                    bar.finish(got)
+                return dest.stat().st_size
+        except ssl.SSLCertVerificationError as exc:
+            errors.append(f"{cand}: cert ({str(exc)[:60]})")
+            continue
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and dest.exists():
+                log(f"{dest.name} is already complete")
+                return dest.stat().st_size
+            errors.append(f"{cand}: HTTP {exc.code}")
+            break
+        except Exception as exc:                    # noqa: BLE001
+            errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:70]})")
+            break
     raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
 
 
@@ -694,9 +706,9 @@ def _gguf_parse(fh, max_pairs: int = 4096,
                 count = struct.unpack("<Q", fh.read(8))[0]
                 values = _gguf_array(fh, etype, count)
                 if values is None:
-                    if count <= _ARRAY_CAP:
-                        for _ in range(count):
-                            _gguf_skip(fh, etype)
+                    # Unsupported array: always walk past it, or the stream desyncs.
+                    for _ in range(count):
+                        _gguf_skip(fh, etype)
                 else:
                     kv[key] = values
             elif interesting and vtype != ARR:
@@ -823,7 +835,7 @@ def local_models() -> list[dict]:
     found: list[dict] = []
     if MODELS_DIR.is_dir():
         for path in sorted(MODELS_DIR.rglob("*.gguf")):
-            if path.name.startswith("mmproj-") or path.suffix == ".part":
+            if path.name.startswith("mmproj-"):
                 continue
             if not gguf_file_ok(path):
                 continue
@@ -842,20 +854,22 @@ _GPU_FREE: int | None = None
 _GPU_TOTAL: int | None = None
 
 
+def _gpu_snapshot() -> tuple[int, int]:
+    """(free, total) in one nvidia-smi call, cached for the whole run."""
+    global _GPU_FREE, _GPU_TOTAL
+    if _GPU_FREE is None or _GPU_TOTAL is None:
+        _GPU_FREE, _GPU_TOTAL = gpu_usage_mib()
+    return _GPU_FREE, _GPU_TOTAL
+
+
 def gpu_free_mib() -> int:
-    """Free VRAM. nvidia-smi is called once per run (~1s)."""
-    global _GPU_FREE
-    if _GPU_FREE is None:
-        _GPU_FREE = _gpu_free_uncached()
-    return _GPU_FREE
+    """Free VRAM."""
+    return _gpu_snapshot()[0]
 
 
 def gpu_total_mib() -> int:
     """Total VRAM of the card (not what is free right now)."""
-    global _GPU_TOTAL
-    if _GPU_TOTAL is None:
-        _GPU_TOTAL = _gpu_total_uncached()
-    return _GPU_TOTAL
+    return _gpu_snapshot()[1]
 
 
 def gpu_usage_mib() -> tuple[int, int]:
@@ -872,14 +886,6 @@ def gpu_usage_mib() -> tuple[int, int]:
     except (ValueError, IndexError):
         return 0, 0
     return free, total
-
-
-def _gpu_free_uncached() -> int:
-    return gpu_usage_mib()[0]
-
-
-def _gpu_total_uncached() -> int:
-    return gpu_usage_mib()[1]
 
 
 def gpu_name() -> str:
@@ -1014,6 +1020,7 @@ def plan_context(meta: dict, weights_mib: int, free_mib: int,
             meta.get("ctx_train"), "ctx_safe": 0, "ctx_max": 0,
             "limited_by": "", "reason": profile.get("reason", ""),
             "assumptions": profile.get("assumptions", []),
+            "overhead_mib": profile.get("overhead_mib", 0.0),
             "per_token_lo_kib": profile.get("per_token_lo", 0.0) / 1024,
             "per_token_hi_kib": profile.get("per_token_hi", 0.0) / 1024}
     if not profile.get("ok"):
@@ -1040,14 +1047,6 @@ def plan_context(meta: dict, weights_mib: int, free_mib: int,
 def fits_weights(meta: dict, weights_mib: int, free_mib: int) -> bool:
     """Hard gate: do the weights and buffers fit at all, ignoring KV?"""
     return weights_mib + BUFFER_MIB <= free_mib
-
-
-def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
-    """Compatibility view for callers that just need the upper bound."""
-    profile = kv_profile(meta)
-    if not profile.get("ok"):
-        return 0.0, 0.0, False
-    return profile["per_token_hi"], profile["overhead_mib"], False
 
 
 # --------------------------------------------------------------------------- #
@@ -1116,11 +1115,16 @@ def proc_cmdline(pid: int) -> str:
 
 
 def is_our_llama(pid: int, port: int) -> bool:
+    """Own process = image looks like llama AND the command line names this port.
+
+    An unreadable command line is NOT ownership: killing a foreign llama.cpp
+    process would be worse than leaving a stale one alone.
+    """
     image = proc_image(pid).lower()
     if "llama" not in image:
         return False
     cmdline = proc_cmdline(pid)
-    return not cmdline or str(port) in cmdline
+    return bool(cmdline) and str(port) in cmdline
 
 
 def kill_pid(pid: int) -> bool:
@@ -1223,24 +1227,6 @@ def venv_python_path() -> Path:
     return VENV_DIR / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
 
 
-def system_python(cache: Cache) -> str:
-    """The validated system interpreter: the cache value or the one running setup."""
-    python = cache.get("python")
-    return python if python and Path(python).exists() else sys.executable
-
-
-def world_python(cache: Cache) -> str:
-    """The interpreter that runs a world: the venv if usable, else system python.
-
-    A venv inside a Low-labelled directory runs as Low and can neither write
-    worlds nor reach Docker; such a venv is marked venv_unusable.
-    """
-    venv = cache.get("venv")
-    if cache.get("venv_unusable") or not venv:
-        return system_python(cache)
-    return str(venv)
-
-
 def _probe_writable(worlds: Path, python: str, tag: str) -> str:
     """Try to create and remove a directory with the given interpreter."""
     probe = worlds / f".{tag}_probe_{os.getpid()}"
@@ -1325,11 +1311,12 @@ def phase_python(cache: Cache, args) -> str:
                 log(f"venv: {info}")
                 return status
         else:
-            log("venv is broken - recreating", "WARN")
-            shutil.rmtree(VENV_DIR, ignore_errors=True)
+            log("venv is broken", "WARN")
+            if not args.check:
+                shutil.rmtree(VENV_DIR, ignore_errors=True)
     if args.check:
-        log("venv is missing (it will be created in a normal run)", "WARN")
-        return "fail"
+        log("venv is missing or broken (a normal run will create it)", "WARN")
+        return "todo"
 
     log(f"creating venv: {VENV_DIR}")
     rc, out = run([python, "-m", "venv", str(VENV_DIR)], timeout=300)
@@ -1375,8 +1362,7 @@ def find_docker() -> str | None:
     exe = which_exe("docker")
     if exe:
         return exe
-    typical = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
-    return str(typical) if typical.is_file() else None
+    return str(DOCKER_EXE_TYPICAL) if DOCKER_EXE_TYPICAL.is_file() else None
 
 
 def docker_exe(cache: Cache) -> str:
@@ -1394,8 +1380,7 @@ def install_docker_desktop() -> str | None:
         return None
     if not winget_install("Docker.DockerDesktop", timeout=1800):
         return None
-    exe = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
-    return str(exe) if exe.is_file() else find_docker()
+    return str(DOCKER_EXE_TYPICAL) if DOCKER_EXE_TYPICAL.is_file() else find_docker()
 
 
 def docker_state(docker: str) -> tuple[str, str]:
@@ -1424,8 +1409,7 @@ def docker_alive(docker: str) -> bool:
 def start_docker_desktop(cache: Cache, args) -> bool:
     desktop = cache.get("docker_desktop")
     if not desktop or not Path(desktop).exists():
-        typical = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
-        desktop = str(typical) if typical.is_file() else ""
+        desktop = str(DOCKER_DESKTOP_TYPICAL) if DOCKER_DESKTOP_TYPICAL.is_file() else ""
         if not desktop:
             desktop = ask("Path to Docker Desktop.exe",
                   hint="a full path, for example C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe") or ""
@@ -1449,7 +1433,8 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         if docker_alive(docker):
             log(f"daemon is up after {(i + 1) * 5}s")
             return True
-        sys.stdout.write("\n") if sys.stdout.isatty() else None
+        if sys.stdout.isatty():
+            sys.stdout.write("\n")
         status(f"waiting for the Docker daemon... {(i + 1) * 5}s")
     sys.stdout.write("\n")
     log("daemon did not come up within 300s", "ERROR")
@@ -1955,6 +1940,9 @@ def download_hf(repo: str, quant: dict, cache: Cache) -> Path | None:
 
 def phase_model(cache: Cache, args) -> str:
     cached = cache.get("model_path")
+    if _MODEL_REQUEST:
+        # An explicit --model NAME outranks the cache: the human asked for it.
+        cached = None
     if cached and Path(cached).exists() and gguf_file_ok(Path(cached)):
         record = model_record(Path(cached))
         log(f"model from setup.json: {Path(cached).name} ({record['size_mib']} MiB, "
@@ -2121,6 +2109,9 @@ def _store_model(cache: Cache, record: dict) -> None:
     cache.set("model_has_template", meta.get("has_chat_template"))
     if record.get("sha256"):
         cache.set("model_sha256", record["sha256"])
+    else:
+        # A local GGUF must not inherit sha256/repo of a model cached earlier.
+        cache.drop("model_sha256", "model_repo")
     cache.set("model_fingerprint", model_fingerprint(record))
     if not meta.get("has_chat_template"):
         warn("the GGUF has no chat_template - tool calls will not work; an "
@@ -2306,12 +2297,8 @@ def phase_context(cache: Cache, args) -> str:
     else:
         chosen = parse_ctx(answer, default)
     if plan["estimable"] and chosen > ctx_max:
-        if False:
-            warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")
-            chosen = ctx_max
-        else:
-            warn(f"{chosen} is above the estimated maximum {ctx_max} - keeping it, "
-                 "but lower the context on OOM")
+        warn(f"{chosen} is above the estimated maximum {ctx_max} - keeping it, "
+             "but lower the context on OOM")
     if chosen < MIN_CTX:
         log(f"context {chosen} is below the minimum {MIN_CTX}", "ERROR")
         return "fail"
@@ -2427,7 +2414,11 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     elif "--reasoning" in flags:
         cmd += ["--reasoning", "off"]
     if cache.get("device") is not None:
-        cmd += ["--device", str(cache.get("device"))]
+        if {"--device", "-dev"} & flags:
+            cmd += ["--device", str(cache.get("device"))]
+        else:
+            warn("this llama.cpp build has no --device flag - the device override "
+                 "is ignored")
     return cmd
 
 
@@ -2460,6 +2451,7 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
             log(f"server is ready (pid {proc.pid})")
             return True
         if proc.poll() is not None:
+            cache.drop("server_pid", "server_started_at", "server_cmd")
             log(f"process exited with code {proc.returncode}", "ERROR")
             _explain_server_crash()
             return False
@@ -2468,6 +2460,14 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
                          f"{int(time.monotonic() - (deadline - 180))}s")
         sys.stdout.flush()
     sys.stdout.write("\n")
+    # Never leave a half-started server behind: it would keep the port and VRAM.
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    cache.drop("server_pid", "server_started_at", "server_cmd")
     log("the server did not answer within 180s", "ERROR")
     _explain_server_crash()
     return False
@@ -2500,6 +2500,13 @@ def phase_server(cache: Cache, args) -> str:
     ctx = int(cache.get("ctx") or DEFAULT_CTX)
     state, _ = server_health(port)
 
+    if state == "loading":
+        log("the server is starting, waiting up to 120s")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and server_health(port)[0] == "loading":
+            time.sleep(5)
+        state = server_health(port)[0]
+
     if state == "ok":
         if model_path and server_model_matches(port, model_path):
             log(f"a server with the right model is already running on port {port} "
@@ -2522,19 +2529,14 @@ def phase_server(cache: Cache, args) -> str:
             log("this is a foreign process - not killing it. Stop it manually or "
                 "change the port", "ERROR")
             return "fail"
-    elif state == "loading":
-        log("the server is starting, waiting up to 120s")
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and server_health(port)[0] == "loading":
-            time.sleep(5)
-        state = server_health(port)[0]
 
     if args.no_start:
         # Asked for on purpose: a server that is not running is not a failure.
         log(f"server state: {state} (--no-start, nothing was started)", "WARN")
         return "ok"
 
-    if state in ("foreign", "refused") and args.check:
+    if args.check:
+        # Diagnostics must never start a process: report and stop.
         log(f"the server is not ready (state: {state})", "WARN")
         return "fail"
 
@@ -2556,20 +2558,6 @@ def phase_server(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 # Phase: smoke
 # --------------------------------------------------------------------------- #
-
-def compose_env(target: Path) -> dict:
-    env = os.environ.copy()
-    env["CONTAINER_NAME"] = f"sbx-{target.name}"
-    env["CONTAINER_IMAGE"] = IMAGE
-    return env
-
-
-def world_env(target: Path, cache: Cache) -> dict:
-    """Environment for a world: container name/image plus the verified docker path."""
-    env = compose_env(target)
-    env["LLM_SANDBOX_DOCKER"] = docker_exe(cache)
-    return env
-
 
 def phase_smoke(cache: Cache, args) -> str:
     docker = docker_exe(cache)
@@ -2601,9 +2589,15 @@ def phase_report(cache: Cache, args) -> str:
 
     rows = [(name, RESULT_TEXT.get(_PHASE_STATUS.get(name, "?"), "?"))
             for name in PHASE_ORDER if name != "report"]
-    width = max(len(name) for name, _ in rows) + 2
+    free = gpu_free_mib()
+    total = gpu_total_mib()
+    port = int(cache.get("port") or 0)
+    server_up = bool(cache.get("server_pid")) and bool(port) \
+        and server_health(port)[0] == "ok"
+    width = max([len("component")] + [len(name) for name, _ in rows]) + 2
     emit("\n  what the environment looks like")
     emit("  " + "component".ljust(width) + "state".ljust(14) + "value")
+    server_pid = cache.get("server_pid")
     values = {
         "python": ("system python (venv unusable)" if cache.get("venv_unusable")
                    else "venv" if cache.get("venv") else (cache.get("python") or "")),
@@ -2614,30 +2608,25 @@ def phase_report(cache: Cache, args) -> str:
                   if cache.get("model_path") else ""),
         "port": str(cache.get("port") or ""),
         "context": str(cache.get("ctx") or ""),
-        "server": (f"pid {cache.get('server_pid')}" if cache.get("server_pid") else ""),
-        "smoke": "compose only",
+        "server": (f"pid {server_pid}" + ("" if server_up else " (not responding)")
+                   if server_pid else ""),
+        "smoke": "compose only" if _PHASE_STATUS.get("smoke") in ("ok", "fixed") else "",
     }
     for name, status in rows:
         emit(f"  {name.ljust(width)}{status.ljust(14)}{values.get(name, '')}")
 
-
-    free = gpu_free_mib()
-    total = gpu_total_mib()
-    port = int(cache.get("port") or 0)
-    server_up = bool(cache.get("server_pid")) and bool(port) \
-        and server_health(port)[0] == "ok"
     if total:
         busy = total - free
         emit(f"\n  VRAM  {free} MiB free of {total} ({busy} MiB in use)")
         if server_up:
             emit(f"  part of it is held by our llama-server (pid "
-                  f"{cache.get('server_pid')}); it frees on stop")
+                  f"{server_pid}); it frees on stop")
         elif busy > 512:
             emit(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
                   "free it and the context grows")
     if server_up:
-        emit(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
-        emit(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
+        emit(f"\n  server: http://127.0.0.1:{port} (pid {server_pid})")
+        emit(f"  stop: taskkill /PID {server_pid} /T /F")
     emit("\n  next:")
     emit("    python deploy.py            # snapshot the current environment "
           "into checkpoints/")
@@ -2716,7 +2705,9 @@ def apply_overrides(cache: Cache, args) -> None:
             path = found[0] if found else None
         if path and path.is_file():
             cache.set("llama_exe", str(path))
-            cache.set("llama_subcmd", None)
+            # The unified binary needs the `serve` subcommand; llama-server.exe does not.
+            cache.set("llama_subcmd",
+                      "serve" if path.name.lower() == "llama.exe" else None)
             cache.drop("llama_exe_stamp", "llama_flags")
         else:
             log(f"--llama: no binary at {args.llama}", "WARN")
@@ -2733,7 +2724,13 @@ def apply_overrides(cache: Cache, args) -> None:
 
 
 def main() -> int:
+    global _MODEL_REQUEST
     _init_console()
+    # A fresh CLI run starts clean even when main() is called twice in one process
+    # (tests, REPL): stale statuses and flags must not leak between runs.
+    _PHASE_STATUS.clear()
+    _WARNINGS.clear()
+    _MODEL_REQUEST = ""
     args = parse_args()
     setup_colors(getattr(args, "color", "auto"))
     LOGS_DIR.mkdir(exist_ok=True)

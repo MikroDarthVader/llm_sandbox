@@ -205,6 +205,10 @@ check("kv: only layers with KV heads are counted",
       (profile["per_token_lo"], profile["per_token_hi"]))
 check("kv: hybrid estimate yields a positive context",
       setup.plan_context(HYBRID, 1048, 7000)["ctx_max"] >= setup.MIN_CTX)
+_plan = setup.plan_context(HYBRID, 1048, 7000)
+check("kv: plan exposes overhead for the no-fit hint",
+      "overhead_mib" in _plan and _plan["overhead_mib"] >= 0,
+      _plan.get("overhead_mib"))
 
 check("kv: missing fields are not estimated",
       setup.kv_profile({"arch": "x"})["ok"] is False)

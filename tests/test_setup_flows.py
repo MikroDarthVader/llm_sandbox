@@ -183,10 +183,89 @@ with mock.patch.object(setup, "which_exe", return_value="winget"), \
 check("docker: winget install on consent",
       bool(found) and str(found).lower().endswith("docker.exe"), found)
 
-# --- world interpreter ---------------------------------------------------
-check("world python: usable venv", setup.world_python(fresh_cache(venv="v")) == "v")
-check("world python: Low venv -> system python",
-      setup.world_python(fresh_cache(venv="v", venv_unusable="low")) == sys.executable)
+# --- process ownership ---------------------------------------------------
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value=""):
+    check("ownership: unreadable cmdline is not ours",
+          setup.is_our_llama(1234, 8090) is False)
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="llama-server --port 8090"):
+    check("ownership: matching port is ours", setup.is_our_llama(1234, 8090) is True)
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="llama-server --port 8091"):
+    check("ownership: another port is not ours", setup.is_our_llama(1234, 8090) is False)
+with mock.patch.object(setup, "proc_image", return_value="python.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="--port 8090"):
+    check("ownership: non-llama image is not ours", setup.is_our_llama(1234, 8090) is False)
+
+# --- --check must not mutate or launch -----------------------------------
+venv_dir = workdir() / "venv"
+venv_dir.mkdir()
+broken_venv_python = venv_dir / "Scripts" / "python.exe"
+broken_venv_python.parent.mkdir()
+broken_venv_python.write_bytes(b"")
+
+
+def python_ok(exe):
+    return (True, sys.executable) if str(exe) == sys.executable else (False, "broken")
+
+
+cache = fresh_cache(python=sys.executable)
+with mock.patch.object(setup, "venv_python_path", return_value=broken_venv_python), \
+        mock.patch.object(setup, "VENV_DIR", venv_dir), \
+        mock.patch.object(setup, "_python_ok", side_effect=python_ok):
+    status = setup.phase_python(cache, mock.Mock(check=True))
+check("python --check: broken venv is not deleted",
+      status == "todo" and venv_dir.exists(), status)
+
+cache = fresh_cache(port=8090, model_path=str(model), ctx=16384)
+with mock.patch.object(setup, "server_health", return_value=("refused", {})), \
+        mock.patch.object(setup, "launch_server",
+                          side_effect=AssertionError("must not launch")):
+    status = setup.phase_server(cache, mock.Mock(check=True, no_start=False))
+check("server --check: never launches", status == "fail", status)
+
+health_calls = {"n": 0}
+
+
+def health_after_loading(port, timeout=2.0):
+    health_calls["n"] += 1
+    return ("loading", {}) if health_calls["n"] == 1 else ("ok", {})
+
+
+cache = fresh_cache(port=8090, model_path=str(model), ctx=16384)
+with mock.patch.object(setup, "server_health", side_effect=health_after_loading), \
+        mock.patch.object(setup, "server_model_matches", return_value=True), \
+        mock.patch.object(setup, "launch_server",
+                          side_effect=AssertionError("must not launch")):
+    status = setup.phase_server(cache, mock.Mock(check=False, no_start=False))
+check("server: loading -> ok is reused, not duplicated", status == "ok", status)
+
+# --- flags outrank a warm cache ------------------------------------------
+warm_model = fake_model()
+cache = fresh_cache(model_path=str(warm_model))
+with mock.patch.object(setup, "_MODEL_REQUEST", "org/repo"), \
+        mock.patch.object(setup, "local_models", return_value=[]), \
+        mock.patch.object(setup, "_model_from_hf", return_value="fixed") as from_hf, \
+        mock.patch.object(setup, "ask",
+                          side_effect=AssertionError("must not ask")):
+    status = setup.phase_model(cache, mock.Mock(check=False))
+check("model: --model NAME outranks the warm cache",
+      status == "fixed" and from_hf.call_args is not None
+      and from_hf.call_args.args[2] == "org/repo", from_hf.call_args)
+
+# --- context: the model-does-not-fit branch must not crash ---------------
+CTX_META = {"arch": "gemma4", "ctx_train": 131072, "block_count": 42,
+            "head_count_kv": 2, "key_length": 512, "value_length": 512,
+            "sliding_window": 512, "swa_pattern": [True] * 36 + [False] * 6,
+            "shared_kv_layers": 18}
+cache = fresh_cache(model_path=str(fake_model()))
+with mock.patch.object(setup, "gguf_meta", return_value=CTX_META), \
+        mock.patch.object(setup, "gpu_free_mib", return_value=100), \
+        mock.patch.object(setup, "local_models", return_value=[]), \
+        mock.patch.object(setup, "server_health", return_value=("refused", None)):
+    status = setup.phase_context(cache, mock.Mock(ctx=None, check=False))
+check("context: no-fit branch fails cleanly (no KeyError)", status == "fail", status)
 
 # --- flags ---------------------------------------------------------------
 cache = fresh_cache()
@@ -208,7 +287,14 @@ def run_main(statuses, check_mode=False, warnings_after=0):
     setup._WARNINGS.clear()
     order = list(statuses) + ["report"]
     phases = {name: (lambda c, a, s=st: s) for name, st in statuses.items()}
-    phases["report"] = lambda c, a: "ok"
+
+    def report_phase(cache, args):
+        # main() resets warnings at start, so inject them during the run.
+        for _ in range(warnings_after):
+            setup.warn("test")
+        return "ok"
+
+    phases["report"] = report_phase
     tmp = workdir()
     with mock.patch.object(setup, "PHASE_ORDER", order), \
             mock.patch.object(setup, "PHASES", phases), \
@@ -217,8 +303,6 @@ def run_main(statuses, check_mode=False, warnings_after=0):
             mock.patch.object(setup, "SETUP_LOG", tmp / "setup.log"), \
             mock.patch.object(sys, "argv", ["setup.py"] +
                               (["--check"] if check_mode else [])):
-        for _ in range(warnings_after):
-            setup._WARNINGS.append("test")
         return setup.main(), tmp, dict(setup._PHASE_STATUS)
 
 

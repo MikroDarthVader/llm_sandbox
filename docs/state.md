@@ -26,12 +26,12 @@ llm_sandbox/
 ├── setup.json              машинный кеш, gitignore, в мир копируется
 ├── scripts/                7 модулей рантайма (таблица ниже)
 ├── prompts/                base_system.md, user_task.md; genesis.md отсутствует
-├── tests/                  3 файла проверок setup.py + .work/ (рабочие папки)
+├── tests/                  3 файла проверок setup.py; tests/.work/ создаётся при прогоне
 ├── docs/                   консолидированный набор: README, architecture, state, setup, roadmap
 ├── resources/llama.cpp/    переносимая CUDA-сборка llama.cpp
 ├── resources/models/       пусто в этом клоне (модель берётся из кеша Ollama)
-├── checkpoints/            миры; сейчас только остаток setup_smoke/
-├── logs/                   report.txt, setup.log, llama-server.log, разовые пробы
+├── checkpoints/            миры, создаёт deploy.py; в этом клоне пусто
+├── logs/                   report.txt, setup.log, llama-server.log
 └── venv/                   Python 3.12.0; рантайму не нужен (pip-зависимостей нет)
 ```
 
@@ -85,7 +85,7 @@ llm_sandbox/
 
 `run.py` ищет мир: явный аргумент (cwd → `ROOT/arg` → `ROOT/checkpoints/arg`), иначе **числовой максимум** `checkpoints/checkpoint_*` (`run.py:9-18`). Проверяет наличие `scripts/runner.py`, `cfg.json`, `docker-compose.yml` (`run.py:25-26`), создаёт `fs/` и `state/` (`run.py:28`), выставляет `CONTAINER_NAME=sbx-<dir>` и `CONTAINER_IMAGE` (из `cfg.container.image`, которого в конфиге нет → `ubuntu:22.04`) (`run.py:30-31`), делает `docker compose up -d` (`run.py:32-33`) и запускает `scripts/runner.py` **тем же интерпретатором** (`sys.executable`) с cwd мира (`run.py:36`).
 
-Путь к docker: `run.py:7` и `tools.py:60` читают только `LLM_SANDBOX_DOCKER` из окружения, по умолчанию `"docker"`. Проверенный setup путь (`setup.py:1382-1384`) в рантайм не попадает: единственный инжектор `world_env` (`setup.py:2567-2571`) не имеет вызовов, а setup больше не запускает миры (`setup.py:2587`).
+Путь к docker: `run.py:7` и `tools.py:60` читают только `LLM_SANDBOX_DOCKER` из окружения, по умолчанию `"docker"`. Проверенный setup путь (`setup.py:docker_exe`) в рантайм не попадает: setup больше не запускает миры (`setup.py:phase_smoke`), а инжектора окружения в setup нет — `compose_env`/`world_env` удалены как мёртвый код при рефакторинге 2026-12-03.
 
 ### 3.7 Контейнер
 
@@ -111,13 +111,17 @@ llm_sandbox/
 | `agents[].behavior` | 15-17 | fast/greedy/idle | `agents.py:30` (только `StubAgent`) | мёртв при `agent_type=llm` |
 | `stub.*` | 19 | 0.05/0.25/3 | `runner.py:208` → `agents.py:32-34` | мёртв при `agent_type=llm` |
 
-Владельцы `image`: четыре — `run.py:31` (fallback `ubuntu:22.04`), `docker-compose.yml:3` (env-дефолт), `setup.py:53` (`IMAGE`), `setup.json.image` (пишет/читает только setup; `setup.py:2610`). Рантайм никогда не видит образ, заданный где-либо ещё.
+Владельцы `image`: четыре — `run.py:31` (fallback `ubuntu:22.04`), `docker-compose.yml:3` (env-дефолт), `setup.py:IMAGE` (`IMAGE`), `setup.json.image` (пишет/читает только setup; `setup.py:phase_report`). Рантайм никогда не видит образ, заданный где-либо ещё.
 
 ### 4.2 `setup.json` — машинный кеш
 
-Пишется только `setup.py`, атомарно: `.tmp` + `os.replace` (`setup.py:334-368`, запись 362-368). В git не входит (`.gitignore:10`); копируется в миры (`manifest.json:7`). Сейчас 28 ключей. Рантайм читает **один**: `port` (`runner.py:182`) — при наличии файла он побеждает `cfg.llm.port`, а `cfg.llm.*` остаётся фолбэком для мира без `setup.json` (`runner.py:179-181`); `host` принудительно `127.0.0.1` (`runner.py:184`). Остальные ключи нужны setup'у либо не читаются вовсе.
+Пишется только `setup.py`, атомарно: `.tmp` + `os.replace` (`setup.py:Cache`). В git не входит (`.gitignore:10`); копируется в миры (`manifest.json:7`). Сейчас 28 ключей. Рантайм читает **один**: `port` (`runner.py:182`) — при наличии файла он побеждает `cfg.llm.port`, а `cfg.llm.*` остаётся фолбэком для мира без `setup.json` (`runner.py:179-181`); `host` принудительно `127.0.0.1` (`runner.py:184`). Остальные ключи нужны setup'у либо не читаются вовсе.
 
-Write-only ключи (пишутся, не читаются нигде): `llama_cuda` (`setup.py:1742`), `llama_help_hash` (1824), `gpu_name` (1834), `vram_total_mib` (1842), `llama_version_full` (1847 — дубль `llama_version`), `model_repo` (2072), `model_ctx_train` (2120), `model_has_template` (2121), `model_sha256` (2123), `model_fingerprint` (2124), `server_started_at` (2453) — всего 11.
+Write-only ключи (пишутся, не читаются нигде): `llama_cuda`, `llama_help_hash`, `gpu_name`,
+`vram_total_mib`, `llama_version_full` (дубль `llama_version`) — пишет `setup.py:phase_llama`;
+`model_repo` — `setup.py:_model_from_hf`; `model_ctx_train`, `model_has_template`,
+`model_sha256`, `model_fingerprint` — `setup.py:_store_model`; `server_started_at` —
+`setup.py:launch_server`. Всего 11.
 
 ### 4.3 Мёртвые и висячие поля
 
@@ -131,7 +135,7 @@ Write-only ключи (пишутся, не читаются нигде): `llama
 
 ### 5.1 Модель и KV
 
-`gemma-4-E4B-it` Q4_0 GGUF: файл 4.26 GiB, 4.90 BPW, 7.46 B параметров, обученный контекст 131072 (исторический замер, §5.3). В живом `setup.json` записан блоб Ollama `model_size_mib = 5238` (`setup.json:428-433`), то есть кеш на этой машине — не тот файл, на котором сняты замеры Q4_0 (4362 MiB; та же величина используется в `tests/test_setup.py:52`). Это расхождение не объяснено и относится к текущей машине, а не к замерам.
+`gemma-4-E4B-it` Q4_0 GGUF: файл 4.26 GiB, 4.90 BPW, 7.46 B параметров, обученный контекст 131072 (исторический замер, §5.3). В живом `setup.json` записан блоб Ollama `model_size_mib = 5238` (`setup.json:428-433`), то есть кеш на этой машине — не тот файл, на котором сняты замеры Q4_0 (4362 MiB; та же величина используется в `tests/test_setup.py:BUFFER_MIB`). Это расхождение не объяснено и относится к текущей машине, а не к замерам.
 
 KV-архитектура (исторический замер): 42 слоя, из них 4 глобальных (полный KV, суммарно ≈16 КиБ/токен) и 20 со скользящим окном 512 (≈40 MiB фиксировано), 18 переиспользуют чужой KV. Формулы, проверенные регрессией на трёх сохранённых состояниях с точностью 0.01 MiB:
 
@@ -141,7 +145,7 @@ KV без swa-full  = 16 КиБ/токен + 40 MiB
 KV с swa-full    = 56 КиБ/токен
 ```
 
-Современный `setup.py` не использует эти формулы напрямую: `kv_profile` (`setup.py:947-1005`) выводит диапазон «lo..hi» из GGUF-метаданных, потому что точное число слоёв-владельцев KV в файле не записано, а `plan_context` (`setup.py:1008-1037`) считает `ctx_safe..ctx_max` из свободной VRAM, веса, буфера 1280 MiB и фиксированного SWA-оверхеда. Для живого мира контекст уже зафиксирован в `setup.json` (`ctx = 17408`, `setup.json:435`).
+Современный `setup.py` не использует эти формулы напрямую: `kv_profile` (`setup.py:kv_profile`) выводит диапазон «lo..hi» из GGUF-метаданных, потому что точное число слоёв-владельцев KV в файле не записано, а `plan_context` (`setup.py:plan_context`) считает `ctx_safe..ctx_max` из свободной VRAM, веса, буфера 1280 MiB и фиксированного SWA-оверхеда. Для живого мира контекст уже зафиксирован в `setup.json` (`ctx = 17408`, `setup.json:435`).
 
 ### 5.2 Эксперимент с `--swa-full`
 
@@ -168,7 +172,7 @@ KV с swa-full    = 56 КиБ/токен
 | Prefill, 50k контекста | 3645 tok/s | |
 | Потолок хода | ~91k токенов | бюджет 100 s, чтения по 3000, генерация 100 ток./вызов, ~36 вызовов |
 
-Проекция памяти из стартового лога врёт: реальный замер дал +817 MiB сверх проекции (CUDA-графы, 898 штук, и compute-буфер); та же поправка зашита в `BUFFER_MIB = 1280` (`setup.py:52`). Мерить нужно `nvidia-smi` под нагрузкой.
+Проекция памяти из стартового лога врёт: реальный замер дал +817 MiB сверх проекции (CUDA-графы, 898 штук, и compute-буфер); та же поправка зашита в `BUFFER_MIB = 1280` (`setup.py:BUFFER_MIB`). Мерить нужно `nvidia-smi` под нагрузкой.
 
 ### 5.4 Деградация prefill и потолок
 
@@ -183,12 +187,12 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 
 ### 5.5 Флаги сервера
 
-Команда не хранится в коде константой — её строит `build_server_cmd` (`setup.py:2406-2431`) из кеша и `llama_flags`:
+Команда не хранится в коде константой — её строит `build_server_cmd` (`setup.py:build_server_cmd`) из кеша и `llama_flags`:
 
-* `-m <model> --host 127.0.0.1 --port <port> --jinja` — всегда; сервер слушает только loopback, чтобы контейнер не мог обойти бюджет через `curl host.docker.internal` (`setup.py:54,2411`);
-* `-c <ctx>` (если флаг поддерживается), `-fa on`, `-np 1`, `-ngl 999`, `--no-mmproj` (`setup.py:2413-2422`) — `--no-mmproj` отключает vision-проектор, иначе llama.cpp выключает переиспользование кеша;
-* `--reasoning-budget 0` (или `--reasoning off`, если первого флага нет) — **применяется автоматически** (`setup.py:2425-2428`); это закрывает старую утечку thinking (исторический замер), хотя клиент по-прежнему шлёт `enable_thinking: false` (`llm.py:23`) и считает reasoning-чанки (`llm.py:72-73`);
-* `--cache-ram 2048` добавляется **только если RAM ≤ 16 ГиБ** (`setup.py:2423-2424`). Здесь 32637 MiB (`setup.json:423`), поэтому в живом `server_cmd` его нет (`setup.json:438`); на 16-ГБ машине он появится сам.
+* `-m <model> --host 127.0.0.1 --port <port> --jinja` — всегда; сервер слушает только loopback, чтобы контейнер не мог обойти бюджет через `curl host.docker.internal` (`setup.py:LLAMA_HOST,2411`);
+* `-c <ctx>` (если флаг поддерживается), `-fa on`, `-np 1`, `-ngl 999`, `--no-mmproj` (`setup.py:build_server_cmd`) — `--no-mmproj` отключает vision-проектор, иначе llama.cpp выключает переиспользование кеша;
+* `--reasoning-budget 0` (или `--reasoning off`, если первого флага нет) — **применяется автоматически** (`setup.py:build_server_cmd`); это закрывает старую утечку thinking (исторический замер), хотя клиент по-прежнему шлёт `enable_thinking: false` (`llm.py:23`) и считает reasoning-чанки (`llm.py:72-73`);
+* `--cache-ram 2048` добавляется **только если RAM ≤ 16 ГиБ** (`setup.py:build_server_cmd`). Здесь 32637 MiB (`setup.json:423`), поэтому в живом `server_cmd` его нет (`setup.json:438`); на 16-ГБ машине он появится сам.
 
 ## 6. Наблюдения из прогонов
 
@@ -243,8 +247,8 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 | # | Уровень | Дефект | Улика |
 |---|---|---|---|
 | B1 | P0 | Жёсткий Ctrl+C сохраняет недоигранный раунд: `round` инкрементируется до `run_round`, а `KeyboardInterrupt` сохраняет мир | `runner.py:215` (инкремент до раунда), `runner.py:222` (штатное сохранение), `runner.py:227-229` (сохранение в обработчике); противоречит целевому поведению паузы (недоигранный раунд не должен засчитываться) |
-| B2 | P0 | Мир доверяет скопированному `setup.json` без health-check: чужой/устаревший порт → все ходы `error`, прогон «успешно» завершается | `manifest.json:7`, `deploy.py:27-31`, `runner.py:174-184`; `server_health` есть только в setup (`setup.py:2377`) и рантаймом не вызывается |
-| B3 | P0 | Проверенный setup'ом путь к docker не доходит до рантайма: `run.py`/`tools.py` читают только env `LLM_SANDBOX_DOCKER`, а инжектор мёртв | `setup.py:1382-1384` (обещание), `run.py:7`, `tools.py:60`, `setup.py:2560-2571` (`compose_env`/`world_env` без вызовов) |
+| B2 | P0 | Мир доверяет скопированному `setup.json` без health-check: чужой/устаревший порт → все ходы `error`, прогон «успешно» завершается | `manifest.json:7`, `deploy.py:27-31`, `runner.py:174-184`; `server_health` есть только в setup (`setup.py:server_health`) и рантаймом не вызывается |
+| B3 | P0 | Проверенный setup'ом путь к docker не доходит до рантайма: `run.py`/`tools.py` читают только env `LLM_SANDBOX_DOCKER`, а setup этот env не выставляет | `setup.py:docker_exe` (обещание), `run.py:7`, `tools.py:60`; инжектор `compose_env`/`world_env` удалён как мёртвый код — его надо заменить в этапе B |
 | B4 | P0 | Админ-broadcast противоречит дизайну и нигде не специфицирован: пауза после раунда превращается в текст, вставленный в user-сообщение | `runner.py:136-164,216-220`, `agents.py:84-88`; `architecture.md` §3.6, §9 запрещает broadcast; ни конфига, ни теста |
 | B5 | P1 | `StubAgent` и его конфиг мертвы при `agent_type=llm`, но остаются в схеме | `agents.py:27-62,69`, `runner.py:193,205-208`, `cfg.json:4,15-19`, `core.py:62` |
 | B6 | P1 | Манифест ссылается на отсутствующий `prompts/genesis.md`: каждый деплой печатает `skip` и копирует 15/16 | `manifest.json:18`, `deploy.py:29` |
@@ -290,13 +294,13 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 
 Операционные факты:
 
-* **winnat/Hyper-V.** Служба резервирует диапазоны TCP-портов, и bind падает при пустом `netstat` (порт 9931 попадал в `[9850-9949]` после старта Docker — исторический замер). `setup.py` спрашивает `netsh ... show excludedportrange` и исключает диапазоны из выбора порта (`setup.py:1060-1086`), с явным предупреждением, что остановка winnat ломает NAT Docker (`setup.py:1085-1086`). Порт 8090 выбран свободным.
-* **Git Bash / MSYS.** Пути вида `/c/Users/...` нормализуются в `C:/...` (`setup.py:282-294`); `shutil.which` отдаёт приоритет `.exe`, потому что рядом с `docker.exe` лежит bash-обёртка (`setup.py:270-279`). В Git Bash флаги на `/` конвертируются в пути — нужны двойные слэши (историческое наблюдение), а setup печатает `taskkill /PID ...` для ручного копирования (`setup.py:2640`) — в Git Bash такая строка как есть не сработает. Прогресс-строки не перерисовываются под mintty/pipe (`setup.py:426-431`).
-* **UTF-8.** Консоль обоих процессов переводится в UTF-8 через `reconfigure` с ошибкой-заменой: `runner.py:16-19`, `setup.py:87-92`.
-* **Low integrity.** Репозиторий может быть Low-labelled (так делает песочница); venv внутри наследует метку и не может писать в `checkpoints/` или достучаться до Docker — setup проверяет это пробой (`setup.py:1264-1273,1352-1366`), кладёт `venv_unusable` в кеш и советует системный Python (`setup.py:1318-1319,1356-1362`). Рантайм запускается тем интерпретатором, которым вызван `run.py` (`run.py:36`), а setup миры больше не запускает (`setup.py:2587`).
-* **TLS и зеркала.** GitHub может отдавать цепочку без промежуточного сертификата; клиент пробует проверенный TLS, затем непроверенный контекст с предупреждением, а целостность проверяет структурно (zip/GGUF) и по sha256 (`setup.py:375-415`). Для `github.com`/`api.github.com` перебираются зеркала (`setup.py:57-67,389-393`).
-* **CUDA-сборка переносима.** `resources/llama.cpp` — распакованный релиз: `llama-server.exe` вместе с `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`, `ggml-cuda.dll`; отдельный CUDA Toolkit для запуска не нужен. Setup скачивает main-архив и cudart-архив подходящей версии (`setup.py:1608-1660,1690-1746`).
-* **Драйвер против CUDA-версии.** Сборка выбирается по максимальной CUDA, которую поддерживает установленный драйвер (`setup.py:1610-1660,1663-1672,1693-1698`); старый драйвер не загрузит новый runtime.
+* **winnat/Hyper-V.** Служба резервирует диапазоны TCP-портов, и bind падает при пустом `netstat` (порт 9931 попадал в `[9850-9949]` после старта Docker — исторический замер). `setup.py` спрашивает `netsh ... show excludedportrange` и исключает диапазоны из выбора порта (`setup.py:excluded_port_ranges`), с явным предупреждением, что остановка winnat ломает NAT Docker (`setup.py:port_state`). Порт 8090 выбран свободным.
+* **Git Bash / MSYS.** Пути вида `/c/Users/...` нормализуются в `C:/...` (`setup.py:normalize_path`); `shutil.which` отдаёт приоритет `.exe`, потому что рядом с `docker.exe` лежит bash-обёртка (`setup.py:which_exe`). В Git Bash флаги на `/` конвертируются в пути — нужны двойные слэши (историческое наблюдение), а setup печатает `taskkill /PID ...` для ручного копирования (`setup.py:phase_report`) — в Git Bash такая строка как есть не сработает. Прогресс-строки не перерисовываются под mintty/pipe (`setup.py:Progress`).
+* **UTF-8.** Консоль обоих процессов переводится в UTF-8 через `reconfigure` с ошибкой-заменой: `runner.py:16-19`, `setup.py:_init_console`.
+* **Low integrity.** Репозиторий может быть Low-labelled (так делает песочница); venv внутри наследует метку и не может писать в `checkpoints/` или достучаться до Docker — setup проверяет это пробой (`setup.py:_venv_worlds_problem,1352-1366`), кладёт `venv_unusable` в кеш и советует системный Python (`setup.py:phase_python,1356-1362`). Рантайм запускается тем интерпретатором, которым вызван `run.py` (`run.py:36`), а setup миры больше не запускает (`setup.py:phase_smoke`).
+* **TLS и зеркала.** GitHub может отдавать цепочку без промежуточного сертификата; клиент пробует проверенный TLS, затем непроверенный контекст с предупреждением, а целостность проверяет структурно (zip/GGUF) и по sha256 (`setup.py:_verified_ctx`). Для `github.com`/`api.github.com` перебираются зеркала (`setup.py:GH_API,389-393`).
+* **CUDA-сборка переносима.** `resources/llama.cpp` — распакованный релиз: `llama-server.exe` вместе с `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`, `ggml-cuda.dll`; отдельный CUDA Toolkit для запуска не нужен. Setup скачивает main-архив и cudart-архив подходящей версии (`setup.py:pick_llama_assets,1690-1746`).
+* **Драйвер против CUDA-версии.** Сборка выбирается по максимальной CUDA, которую поддерживает установленный драйвер (`setup.py:pick_llama_assets,1663-1672,1693-1698`); старый драйвер не загрузит новый runtime.
 
 ## 10. Тесты
 
@@ -310,13 +314,13 @@ python tests\test_setup_scenarios.py
 
 | Файл | Что проверяет | Границы |
 |---|---|---|
-| `tests/test_setup.py` | чистые функции: разбор GGUF, порты, зеркала и выбор релиза, `--help`/server command, оценка KV, пресеты контекста | зависит от локального блоба Ollama `~/.ollama/models/blobs/sha256-370c...`; при отсутствии — `[skip]` (`tests/test_setup.py:35-60`); кеш пишется в `%TEMP%` (`tests/test_setup.py:28`) |
-| `tests/test_setup_flows.py` | диалоги, флаги, переиспользование сервера, модель/контекст, диагностика docker, «мировой» интерпретатор, кеш, порядок фаз и коды выхода | без Docker, GPU и сети (docstring, `tests/test_setup_flows.py:1-7`) |
+| `tests/test_setup.py` | чистые функции: разбор GGUF, порты, зеркала и выбор релиза, `--help`/server command, оценка KV, пресеты контекста | зависит от локального блоба Ollama `~/.ollama/models/blobs/sha256-370c...`; при отсутствии — `[skip]` (`tests/test_setup.py`); кеш пишется в `%TEMP%` (`tests/test_setup.py`) |
+| `tests/test_setup_flows.py` | диалоги, флаги, переиспользование сервера, модель/контекст, диагностика docker, поведение `--check`/владение процессом, кеш, порядок фаз и коды выхода | без Docker, GPU и сети (docstring, `tests/test_setup_flows.py:1-7`) |
 | `tests/test_setup_scenarios.py` | полная цепочка фаз с замоканными внешними эффектами: чистая машина, тёплая, `--check`, падение llama | 4 сценария (`tests/test_setup_scenarios.py:163,199,234,275`); всё внешнее замокано (`tests/test_setup_scenarios.py:1-7`) |
 
-Что **не** покрыто: ни один тест не импортирует рантайм (`scripts/*.py`, `run.py`, `deploy.py`); все три файла грузят только `setup.py` через `importlib` (`tests/test_setup.py:10-14`, `tests/test_setup_flows.py:14-18`, `tests/test_setup_scenarios.py:16-20`). Поэтому планировщик, LLM-клиент, тулзы, память, персистентность, deploy/run и broadcast тестами не проверяются. Нет интеграционного прогона с Docker/GPU/настоящей моделью. Тесты сетапа не запускают Docker, GPU и сеть.
+Что **не** покрыто: ни один тест не импортирует рантайм (`scripts/*.py`, `run.py`, `deploy.py`); все три файла грузят только `setup.py` через `importlib` (`tests/test_setup.py`, `tests/test_setup_flows.py:14-18`, `tests/test_setup_scenarios.py:16-20`). Поэтому планировщик, LLM-клиент, тулзы, память, персистентность, deploy/run и broadcast тестами не проверяются. Нет интеграционного прогона с Docker/GPU/настоящей моделью. Тесты сетапа не запускают Docker, GPU и сеть.
 
-Рабочие папки тестов — `tests/.work/<pid>/...` (`tests/test_setup_flows.py:23-24`, `tests/test_setup_scenarios.py:23-24`), gitignore (`.gitignore:20`), но сами тесты их не удаляют — сейчас накоплен 31 каталог.
+Рабочие папки тестов — `tests/.work/<pid>/...` (`tests/test_setup_flows.py:23-24`, `tests/test_setup_scenarios.py:23-24`), gitignore (`.gitignore:20`). Сами тесты их не удаляют; каталог чистится вручную (снимок 2026-12-03: очищен).
 
 ## 11. Артефакты и раскладка
 
@@ -324,27 +328,26 @@ python tests\test_setup_scenarios.py
 |---|---|---|---|
 | `resources/llama.cpp/` | Переносимая CUDA-сборка llama.cpp (exe + dll) | нет (`.gitignore:15`) | работает, нужна setup'у |
 | `resources/models/` | Место для GGUF | нет (`.gitignore:12`) | пусто; модель берётся из кеша Ollama (`setup.json:428`) |
-| `checkpoints/` | Миры, создаются `deploy.py` | нет (`.gitignore:1`) | только `checkpoints/setup_smoke/` — остаток эпохи smoke-мира: 15 файлов, `rounds: 1`, один агент `Smoke`, старый `setup.json` с ключами `smoke_*`; `checkpoint_NNN` нет ни одного |
-| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore:13`) | плюс ~21 разовый скрипт (`probe_*.py`, `tls_probe*.py`, `vram_*.py`, `ui_demo.py`, `docker_probe*.py`) — кодом не используются |
+| `checkpoints/` | Миры, создаются `deploy.py` | нет (`.gitignore:1`) | пусто; `checkpoint_NNN` нет ни одного. Остаток `setup_smoke/` удалён 2026-12-03 |
+| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore:13`) | только рабочие логи; разовые скрипты-пробы удалены 2026-12-03 |
 | `setup.json` | Машинный кеш, 28 ключей | нет (`.gitignore:10`) | пишется атомарно, копируется в миры (`manifest.json:7`) |
 | `venv/` | Python 3.12.0 | нет (`.gitignore:14`) | рантайму не нужен: pip-зависимостей нет |
-| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore:20`) | 31 каталог, тестами не чистится |
-| `__pycache__/` | `setup.cpython-312.pyc` от импорта setup в тестах | нет (`.gitignore:3`) | артефакт, можно удалять |
-| `.refactor/` | Отчёты аудита рантайма и документации | нет (untracked) | справочный материал этого снимка |
+| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore:20`) | создаётся прогоном; на снимке 2026-12-03 очищен |
+| `.refactor/` | Отчёты аудита и скрипт переноса ссылок | нет (untracked, локальный exclude) | временный материал рефакторинга; удаляется по завершении этапов A/B |
 
 В git: `run.py`, `deploy.py`, `manifest.json`, `cfg.json`, `docker-compose.yml`, `setup.py`, `scripts/`, `prompts/`, `tests/`, `docs/`; всё остальное из таблицы — машинное или сгенерированное.
 
-Исторические остатки: `checkpoints/setup_smoke/` (от smoke-эпохи), ключи `smoke_*` в его `setup.json`, `.gitignore`-записи `worlds/`, `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` (планировавшийся переезд/старые пути). Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
+Исторические остатки: `.gitignore`-записи `worlds/`, `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` (планировавшийся переезд/старые пути). Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
 
 ## 12. Второй ПК
 
-`setup.py` теперь сам поднимает окружение: ставит Python (через `winget`, при отсутствии — с python.org), Docker Desktop и запускает его, llama.cpp (скачивание релиза с зеркалами), модель (локальные файлы/Ollama/HuggingFace) — фазы `python → docker → llama → model → port → context → server → smoke → report` (`setup.py:2661-2662`, `PHASES` 2679-2689, `parse_args` 2692-2706). Ручная установка CUDA Toolkit не нужна: сборка приходит вместе с cudart-архивом (`setup.py:1690-1746`), а драйвер только ограничивает максимальную CUDA-версию сборки.
+`setup.py` теперь сам поднимает окружение: ставит Python (через `winget`, при отсутствии — с python.org), Docker Desktop и запускает его, llama.cpp (скачивание релиза с зеркалами), модель (локальные файлы/Ollama/HuggingFace) — фазы `python → docker → llama → model → port → context → server → smoke → report` (`setup.py:PHASE_ORDER`, `setup.py:PHASES`, `setup.py:parse_args`). Ручная установка CUDA Toolkit не нужна: сборка приходит вместе с cudart-архивом (`setup.py:install_llama`), а драйвер только ограничивает максимальную CUDA-версию сборки.
 
 Специфика 8/16 ГБ:
 
-* **8 ГБ VRAM.** Контекст вычисляется планировщиком из свободной VRAM, весов, буфера 1280 MiB и SWA-оверхеда (`setup.py:1008-1037`); на этой машине итог — 17408 (`setup.json:435`). Ожидать 128k от 8-ГБ карты при текущем кеше модели (5238 MiB) нельзя; исторические 128k получены на Q4_0 4362 MiB (см. §5.1, §5.3).
-* **16 ГБ RAM.** При `ram_total_mib <= 16384` сервер автоматически получает `--cache-ram 2048`, иначе дефолтный prompt-cache вместе с WSL2 выдавит систему (`setup.py:2423-2424`). На текущей машине 32637 MiB, поэтому флага нет (`setup.json:438`).
-* **Порты.** Выбираются из кандидатов `8090, 8080, 8091, 8181, 18090` (`setup.py:55`) с учётом зарезервированных winnat-диапазонов и занятости (`setup.py:1060-1086`, фаза порта 2134-2198).
+* **8 ГБ VRAM.** Контекст вычисляется планировщиком из свободной VRAM, весов, буфера 1280 MiB и SWA-оверхеда (`setup.py:plan_context`); на этой машине итог — 17408 (`setup.json:435`). Ожидать 128k от 8-ГБ карты при текущем кеше модели (5238 MiB) нельзя; исторические 128k получены на Q4_0 4362 MiB (см. §5.1, §5.3).
+* **16 ГБ RAM.** При `ram_total_mib <= 16384` сервер автоматически получает `--cache-ram 2048`, иначе дефолтный prompt-cache вместе с WSL2 выдавит систему (`setup.py:build_server_cmd`). На текущей машине 32637 MiB, поэтому флага нет (`setup.json:438`).
+* **Порты.** Выбираются из кандидатов `8090, 8080, 8091, 8181, 18090` (`setup.py:PORT_CANDIDATES`) с учётом зарезервированных winnat-диапазонов и занятости (`setup.py:excluded_port_ranges`, фаза порта 2134-2198).
 * **Целевой профиль из старого плана** — RTX 3070 8 ГБ, i5 10-го поколения, 16 ГБ RAM (исторический снимок, git `96780c1:docs/diff01.md` §12); это план, а не проверенная конфигурация второго ПК.
 
 ## Ссылки
