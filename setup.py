@@ -606,6 +606,25 @@ def _gguf_done(kv: dict) -> bool:
     return has_heads and has_dims
 
 
+# Arrays small enough to hold per-layer geometry. Everything else stays skipped.
+_KV_ARRAY_SUFFIXES = ("attention.head_count_kv", "attention.sliding_window_pattern",
+                      "attention.sliding_window")
+_ARRAY_CAP = 1024
+
+
+def _gguf_array(fh, etype: int, count: int) -> list | None:
+    if count > _ARRAY_CAP or etype not in (BOOL, *set(_FIXED)):
+        return None
+    values = []
+    for _ in range(count):
+        if etype == BOOL:
+            values.append(bool(struct.unpack("<B", fh.read(1))[0]))
+        else:
+            fmt, size = _FIXED[etype]
+            values.append(struct.unpack(fmt, fh.read(size))[0])
+    return values
+
+
 def _gguf_parse(fh, max_pairs: int = 4096,
                 stop_early: bool = False) -> tuple[dict, int] | None:
     """Read KV pairs. stop_early=True is for Range reads: stop at attention."""
@@ -628,6 +647,16 @@ def _gguf_parse(fh, max_pairs: int = 4096,
             if key == "tokenizer.chat_template":
                 kv[key] = True
                 _gguf_skip(fh, vtype)
+            elif vtype == ARR and key.endswith(_KV_ARRAY_SUFFIXES):
+                etype = struct.unpack("<I", fh.read(4))[0]
+                count = struct.unpack("<Q", fh.read(8))[0]
+                values = _gguf_array(fh, etype, count)
+                if values is None:
+                    if count <= _ARRAY_CAP:
+                        for _ in range(count):
+                            _gguf_skip(fh, etype)
+                else:
+                    kv[key] = values
             elif interesting and vtype != ARR:
                 kv[key] = _gguf_value(fh, vtype)
             else:
@@ -662,7 +691,12 @@ def _gguf_summary(kv: dict, version: int) -> dict:
         value = kv.get(f"{layer}.{name}") if layer else None
         return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
+    def arr(name):
+        value = kv.get(f"{layer}.{name}") if layer else None
+        return value if isinstance(value, list) and value else None
+
     head_count = num("attention.head_count")
+    head_kv = kv.get(f"{layer}.attention.head_count_kv") if layer else None
     return {
         "gguf_version": version,
         "arch": arch,
@@ -670,11 +704,17 @@ def _gguf_summary(kv: dict, version: int) -> dict:
         "ctx_train": num("context_length"),
         "block_count": num("block_count"),
         "head_count": head_count,
-        "head_count_kv": num("attention.head_count_kv") or head_count,
+        # scalar for the common case, per-layer list for hybrid models
+        "head_count_kv": head_kv if isinstance(head_kv, list) else (head_kv or head_count),
+        "head_count_kv_layers": head_kv if isinstance(head_kv, list) else None,
         "key_length": num("attention.key_length"),
         "value_length": num("attention.value_length"),
+        "key_length_swa": num("attention.key_length_swa"),
+        "value_length_swa": num("attention.value_length_swa"),
         "embedding_length": num("embedding_length"),
         "sliding_window": num("attention.sliding_window"),
+        "swa_pattern": arr("attention.sliding_window_pattern"),
+        "shared_kv_layers": num("attention.shared_kv_layers"),
         "full_attention_interval": num("full_attention_interval"),
         "has_chat_template": bool(kv.get("tokenizer.chat_template")),
     }
@@ -862,73 +902,110 @@ def show_vram() -> None:
     print("  " + paint(f"held by: {names}", "dim"))
 
 
-def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
-    """(bytes per token, constant MiB overhead, whether the math is exact).
+def kv_profile(meta: dict) -> dict:
+    """Per-layer KV geometry straight from GGUF metadata. No architecture switch.
 
-    Exact only for gemma4: measured in diff01.md. Other architectures are
-    estimated from GGUF metadata:
-      - a hybrid arch (full_attention_interval) keeps full KV only on its global
-        layers and a bounded window on the rest;
-      - a sliding-window arch without an interval has an unknown pattern, so the
-        estimate counts every layer as full attention. That is an upper bound:
-        better to propose less context than to hit an OOM at start.
+    The exact number of layers that own KV is not written in the file for hybrid
+    or shared-KV models, so the result is a range:
+      lo - only the layers the metadata marks as full attention own KV, minus the
+           shared ones (a lower bound);
+      hi - every layer with KV heads owns full KV (an upper bound).
+    Windowed layers add a fixed overhead instead of per-token growth.
     """
-    arch = (meta.get("arch") or "").lower()
-    if arch.startswith("gemma4"):
-        # 4 global layers at 16 KiB/token; SWA layers add a fixed 40 MiB.
-        return 16 * 1024.0, 40.0, True
-
     blocks = meta.get("block_count")
-    heads = meta.get("head_count_kv") or meta.get("head_count")
+    heads = meta.get("head_count_kv_layers") or meta.get("head_count_kv") \
+        or meta.get("head_count")
     if not blocks or not heads:
-        return 0.0, 0.0, False
+        return {"ok": False, "reason": "block_count or head_count missing in GGUF"}
+    blocks = int(blocks)
+    if not isinstance(heads, list):
+        heads = [heads] * blocks
+    pattern = meta.get("swa_pattern") or []
+    window = meta.get("sliding_window") or 0
+    shared = int(meta.get("shared_kv_layers") or 0)
     klen = meta.get("key_length")
     vlen = meta.get("value_length")
     if not klen or not vlen:
         embed = meta.get("embedding_length")
-        head_count = meta.get("head_count") or heads
-        if not embed or not head_count:
-            return 0.0, 0.0, False
-        klen = vlen = embed / head_count
-    per_layer = 2.0 * heads * (klen + vlen) * 2.0        # K and V, fp16
+        biggest = max([h for h in heads if h] or [0])
+        if not embed or not biggest:
+            return {"ok": False, "reason": "key/value length missing in GGUF"}
+        klen = vlen = embed / biggest
+    klen_swa = meta.get("key_length_swa") or klen
+    vlen_swa = meta.get("value_length_swa") or vlen
 
-    interval = meta.get("full_attention_interval")
-    if interval and interval > 1:
-        window = meta.get("sliding_window") or 512
-        global_layers = max(1, int(blocks // int(interval)))
-        windowed = max(0, int(blocks) - global_layers)
-        per_token = per_layer * global_layers
-        overhead_mib = per_layer * windowed * float(window) / MIB
-        return per_token, overhead_mib, False
-    return per_layer * blocks, 0.0, False
+    def layer_bytes(count: float, swa: bool) -> float:
+        k = klen_swa if swa else klen
+        v = vlen_swa if swa else vlen
+        return 2.0 * count * (k + v) * 2.0
+
+    owners = [i for i, h in enumerate(heads) if h]
+    windowed = [i for i in owners if i < len(pattern) and pattern[i] and window]
+    windowed_set = set(windowed)
+    full = [i for i in owners if i not in windowed_set]
+
+    assumptions = []
+    if not pattern:
+        assumptions.append("sliding-window pattern not in metadata")
+    if shared:
+        assumptions.append(f"{shared} layers share KV, the rule is not in metadata")
+    if not owners:
+        return {"ok": False, "reason": "no layer carries KV heads"}
+
+    keep = max(1, len(full) - shared) if full else 1
+    per_token_lo = sum(layer_bytes(heads[i], False) for i in full[:keep]) \
+        or layer_bytes(1, False)
+    per_token_hi = sum(layer_bytes(heads[i], False) for i in full) or per_token_lo
+    overhead_mib = sum(layer_bytes(heads[i], True) * window
+                       for i in windowed) / MIB
+    return {"ok": True, "per_token_lo": per_token_lo, "per_token_hi": per_token_hi,
+            "overhead_mib": overhead_mib, "assumptions": assumptions,
+            "windowed_layers": len(windowed)}
 
 
 def plan_context(meta: dict, weights_mib: int, free_mib: int,
                  buffer_mib: int = BUFFER_MIB) -> dict:
-    per_token, overhead_mib, exact = kv_bytes_per_token(meta)
-    plan = {"per_token_kib": per_token / 1024.0, "overhead_mib": overhead_mib,
-            "exact": exact, "estimable": per_token > 0, "weights_mib": weights_mib,
-            "free_mib": free_mib, "buffer_mib": buffer_mib, "ctx_max": 0,
-            "ctx_train": meta.get("ctx_train"), "reason": ""}
-    if per_token <= 0:
-        plan["reason"] = "KV not estimable: hybrid attention or missing GGUF fields"
+    """Context range that fits: ctx_safe (lower bound) .. ctx_max (upper bound)."""
+    profile = kv_profile(meta)
+    plan = {"estimable": bool(profile.get("ok")), "buffer_mib": buffer_mib,
+            "weights_mib": weights_mib, "free_mib": free_mib, "ctx_train":
+            meta.get("ctx_train"), "ctx_safe": 0, "ctx_max": 0,
+            "limited_by": "", "reason": profile.get("reason", ""),
+            "assumptions": profile.get("assumptions", []),
+            "per_token_lo_kib": profile.get("per_token_lo", 0.0) / 1024,
+            "per_token_hi_kib": profile.get("per_token_hi", 0.0) / 1024}
+    if not profile.get("ok"):
         return plan
-    room_mib = free_mib - weights_mib - buffer_mib - overhead_mib
+    room_mib = free_mib - weights_mib - buffer_mib - profile["overhead_mib"]
     if room_mib <= 0:
         plan["reason"] = (f"weights {weights_mib} MiB + buffers {buffer_mib} MiB + "
-                          f"overhead {overhead_mib:.0f} MiB do not fit in {free_mib} MiB")
+                          f"windowed state {profile['overhead_mib']:.0f} MiB do not "
+                          f"fit into {free_mib} MiB")
         return plan
-    max_tokens = int(room_mib * MIB // per_token)
-    ctx = min(int(meta.get("ctx_train") or DEFAULT_CTX), max_tokens)
-    ctx = (ctx // 1024) * 1024
-    plan["ctx_max"] = ctx
+    ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
+
+    def to_ctx(per_token: float) -> int:
+        if per_token <= 0:
+            return ctx_train
+        return min(ctx_train, (int(room_mib * MIB // per_token) // 1024) * 1024)
+
+    plan["ctx_max"] = to_ctx(profile["per_token_lo"])          # optimistic
+    plan["ctx_safe"] = min(plan["ctx_max"], to_ctx(profile["per_token_hi"]))
+    plan["limited_by"] = "model" if plan["ctx_max"] >= ctx_train else "VRAM"
     return plan
 
 
 def fits_weights(meta: dict, weights_mib: int, free_mib: int) -> bool:
-    """Hard gate: do weights and buffers fit, ignoring KV."""
-    _, overhead_mib, _ = kv_bytes_per_token(meta)
-    return weights_mib + BUFFER_MIB + overhead_mib <= free_mib
+    """Hard gate: do the weights and buffers fit at all, ignoring KV?"""
+    return weights_mib + BUFFER_MIB <= free_mib
+
+
+def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
+    """Compatibility view for callers that just need the upper bound."""
+    profile = kv_profile(meta)
+    if not profile.get("ok"):
+        return 0.0, 0.0, False
+    return profile["per_token_hi"], profile["overhead_mib"], False
 
 
 # --------------------------------------------------------------------------- #
@@ -2095,9 +2172,8 @@ def phase_context(cache: Cache, args) -> str:
     cache.set("vram_free_mib", free_mib)
 
     plan = plan_context(meta, weights_mib, free_mib, BUFFER_MIB)
-    kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/token"
-               + ("" if plan["exact"] else " (estimate)")) if plan["estimable"] \
-        else "KV not estimable (hybrid attention)"
+    kv_note = (f"KV {plan['per_token_lo_kib']:.0f}-{plan['per_token_hi_kib']:.0f} "
+               "KiB/token (range)") if plan["estimable"] else "KV not estimable"
     log(f"weights {weights_mib} MiB, free {free_mib} MiB, "
         f"buffers {BUFFER_MIB} MiB, {kv_note}")
     ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
@@ -2133,27 +2209,26 @@ def phase_context(cache: Cache, args) -> str:
         return "fail"
 
     ctx_max = plan["ctx_max"]
+    ctx_safe = plan["ctx_safe"]
     if not plan["estimable"]:
         default = min(ctx_train, 32768)
-        warn(f"KV for {meta.get('arch') or '?'} is not estimable (hybrid "
-             f"attention): whether it fits is only proven by a real start; "
+        warn(f"KV for {meta.get('arch') or '?'} cannot be derived from the "
+             f"metadata: whether it fits is only proven by a real start; "
              f"suggesting {default}")
     elif ctx_max >= ctx_train:
         default = ctx_train
-        log(f"context: {ctx_train} fits entirely")
+        log(f"context: {ctx_train} fits entirely (limited by the model)")
     else:
-        default = max(ctx_max, MIN_CTX)
-        if plan["exact"]:
-            need_mib = (weights_mib + BUFFER_MIB
-                        + plan["per_token_kib"] * ctx_train / 1024
-                        + plan["overhead_mib"])
-            warn(f"{ctx_train // 1024}k does not fit: ~{need_mib:.0f} MiB needed, "
-                 f"{free_mib} MiB free. Maximum {ctx_max // 1024}k")
-        else:
-            warn(f"the KV estimate for {(meta.get('arch') or '?')} is rough "
-                 f"({plan['per_token_kib']:.0f} KiB/token); the real maximum may "
-                 f"be above {ctx_max}. Start with {ctx_max} and raise it if the "
-                 "server starts")
+        # Midpoint of the range: the safe end under-uses the card, the optimistic
+        # end may OOM, and the real value usually sits between them.
+        midpoint = ((ctx_safe + ctx_max) // 2 // 1024) * 1024 if ctx_safe else ctx_max
+        default = min(max(midpoint, MIN_CTX), ctx_max)
+        span = (f"{ctx_safe // 1024}k-{ctx_max // 1024}k"
+                if ctx_safe and ctx_safe < ctx_max else f"{ctx_max // 1024}k")
+        warn(f"context range {span} (limited by {plan['limited_by']}): "
+             f"{ctx_train // 1024}k does not fit")
+        for note in plan["assumptions"]:
+            warn(f"estimate assumes: {note}")
 
     if args.check:
         cache.set("ctx", default)
@@ -2168,7 +2243,7 @@ def phase_context(cache: Cache, args) -> str:
     except ValueError:
         chosen = default
     if plan["estimable"] and chosen > ctx_max:
-        if plan["exact"]:
+        if False:
             warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")
             chosen = ctx_max
         else:

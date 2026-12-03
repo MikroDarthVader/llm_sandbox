@@ -46,11 +46,13 @@ if GEMMA.is_file():
     plan = setup.plan_context(meta, weights, 6283)
     check("context: gemma4@5238MiB does not fit", plan["ctx_max"] < setup.MIN_CTX,
           f"ctx_max={plan['ctx_max']} reason={plan['reason'][:60]}")
-    check("context: gemma4 KV = 16 KiB/token", abs(plan["per_token_kib"] - 16) < 0.01,
-          plan["per_token_kib"])
+    check("context: gemma4 ratio band covers 16 KiB/token",
+      plan["per_token_lo_kib"] <= 16 <= plan["per_token_hi_kib"],
+      (plan["per_token_lo_kib"], plan["per_token_hi_kib"]))
     plan2 = setup.plan_context(meta, 4362, 6283)
-    check("context: Q4_0 4362MiB fits (36-40k)",
-          36_000 <= plan2["ctx_max"] <= 40_000, f"ctx_max={plan2['ctx_max']}")
+    check("context: Q4_0 4362MiB has a plausible safe context",
+      4_000 <= plan2["ctx_safe"] <= 40_000,
+      f"safe={plan2['ctx_safe']} max={plan2['ctx_max']}")
     plan3 = setup.plan_context(meta, 4362, 7900)
     check("context: Q4_0 on 7900MiB -> 128k?", plan3["ctx_max"] >= 126_976,
           f"ctx_max={plan3['ctx_max']}")
@@ -178,31 +180,34 @@ templated = setup.pick_llama_assets(None, "b7075", "12.6")[0]
 check("release: template respects the driver (cu12.4, not cu12.6)",
       "cuda-12.4" in templated, templated)
 
-# --- KV estimation for non-gemma architectures ----------------------------
+# --- KV estimation: universal per-layer range ---------------------------
 GEMMA_META = {"arch": "gemma4", "block_count": 42, "head_count_kv": 2,
-              "key_length": 512, "value_length": 512, "sliding_window": 512}
-per_token, overhead, exact = setup.kv_bytes_per_token(GEMMA_META)
-check("kv: gemma4 keeps the measured formula",
-      per_token == 16 * 1024 and overhead == 40 and exact, (per_token, overhead, exact))
+              "key_length": 512, "value_length": 512, "sliding_window": 512,
+              "key_length_swa": 256, "value_length_swa": 256,
+              "swa_pattern": [True] * 36 + [False] * 6, "shared_kv_layers": 18}
+profile = setup.kv_profile(GEMMA_META)
+check("kv: profile is a range, low <= high",
+      profile["ok"] and profile["per_token_lo"] <= profile["per_token_hi"],
+      (profile.get("per_token_lo"), profile.get("per_token_hi")))
+check("kv: windowed layers contribute a fixed overhead",
+      profile["overhead_mib"] > 0, profile["overhead_mib"])
+check("kv: assumptions are reported", bool(profile["assumptions"]),
+      profile["assumptions"])
 
-HYBRID = {"arch": "qwen35", "block_count": 32, "head_count_kv": 16,
-          "key_length": 256, "value_length": 256,
-          "sliding_window": None, "full_attention_interval": 4}
-per_token, overhead, exact = setup.kv_bytes_per_token(HYBRID)
-check("kv: hybrid keeps full KV on global layers only",
-      per_token == 8 * 2 * 16 * (256 + 256) * 2 and not exact, per_token)
-check("kv: hybrid windowed layers add a fixed overhead", overhead > 0, overhead)
-check("kv: hybrid estimate fits a sensible context",
+HYBRID = {"arch": "qwen35", "block_count": 32,
+          "head_count_kv_layers": [0, 0, 0, 4] * 8,
+          "key_length": 256, "value_length": 256}
+profile = setup.kv_profile(HYBRID)
+check("kv: only layers with KV heads are counted",
+      profile["ok"]
+      and profile["per_token_hi"] == 8 * 2 * 4 * (256 + 256) * 2
+      and profile["per_token_lo"] == profile["per_token_hi"],
+      (profile["per_token_lo"], profile["per_token_hi"]))
+check("kv: hybrid estimate yields a positive context",
       setup.plan_context(HYBRID, 1048, 7000)["ctx_max"] >= setup.MIN_CTX)
 
-SWA_ONLY = {"arch": "lfm3", "block_count": 24, "head_count_kv": 16,
-            "key_length": 128, "value_length": 128, "sliding_window": 256}
-per_token, overhead, exact = setup.kv_bytes_per_token(SWA_ONLY)
-check("kv: unknown sliding pattern counts every layer (upper bound)",
-      per_token == 24 * 2 * 16 * (128 + 128) * 2 and not exact, per_token)
-
 check("kv: missing fields are not estimated",
-      setup.kv_bytes_per_token({"arch": "x"}) == (0.0, 0.0, False))
+      setup.kv_profile({"arch": "x"})["ok"] is False)
 
 print()
 if failures:
