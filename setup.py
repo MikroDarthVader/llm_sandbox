@@ -2217,6 +2217,8 @@ def phase_context(cache: Cache, args) -> str:
 
     ctx_max = plan["ctx_max"]
     ctx_safe = plan["ctx_safe"]
+    span = (f"{ctx_safe // 1024}k-{ctx_max // 1024}k"
+            if ctx_safe and ctx_safe < ctx_max else f"{ctx_max // 1024}k")
     if not plan["estimable"]:
         default = min(ctx_train, 32768)
         warn(f"KV for {meta.get('arch') or '?'} cannot be derived from the "
@@ -2230,8 +2232,6 @@ def phase_context(cache: Cache, args) -> str:
         # end may OOM, and the real value usually sits between them.
         midpoint = ((ctx_safe + ctx_max) // 2 // 1024) * 1024 if ctx_safe else ctx_max
         default = min(max(midpoint, MIN_CTX), ctx_max)
-        span = (f"{ctx_safe // 1024}k-{ctx_max // 1024}k"
-                if ctx_safe and ctx_safe < ctx_max else f"{ctx_max // 1024}k")
         warn(f"context range {span} (limited by {plan['limited_by']}): "
              f"{ctx_train // 1024}k does not fit")
         for note in plan["assumptions"]:
