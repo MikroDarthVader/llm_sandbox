@@ -4,5 +4,23 @@ services:
     container_name: ${CONTAINER_NAME:-agent-env}
     command: ["sleep", "infinity"]
     working_dir: /root
+    # Agents are root in their own container and must be able to apt-get
+    # install tools. The default capability set therefore drops entirely and
+    # only what dpkg/apt and ordinary root work needs comes back. Everything
+    # else (mount, ptrace, net admin, sys modules) stays unavailable.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN           # dpkg chowns installed files
+      - DAC_OVERRIDE    # root reads/writes root files on the bind mount
+      - FOWNER          # chmod/chown on files not owned by the caller
+      - FSETID          # keep setuid/setgid bits set by packages
+      - MKNOD           # packages that create device nodes
+      - NET_RAW         # ping and other raw-socket diagnostics
+      - SETFCAP         # setcap in package maintainer scripts
+      - SETGID          # maintainer scripts dropping to a group
+      - SETUID          # maintainer scripts dropping to a user
     volumes:
       - ./fs:/root

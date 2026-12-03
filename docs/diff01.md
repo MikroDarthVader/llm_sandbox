@@ -225,7 +225,7 @@ Runtime (`state/`, `fs/`) в манифест не входит, поэтому 
 | llm.py, tools.py, memory.py | работает, проверено |
 | social.py | чаты работают: 6 тулзов, unread-уведомления, офлайн-тесты |
 | gov.py | бюджетные голоса + proposals + закрытие/применение, офлайн-тесты |
-| deploy.py, run.py, manifest, compose | работает: именованные миры в `worlds/`, 2 живых прогона |
+| deploy.py, run.py, manifest, compose | работает: именованные миры в `worlds/`; compose харденинг (cap_drop ALL + add-back, no-new-privileges) |
 | prompts/base_system.md | минимальная заглушка на 2 абзаца, требует переписи |
 | prompts/user_task.md | микрозадача про notes.txt (см. §6) |
 | prompts/genesis.md | не создан |
@@ -490,7 +490,7 @@ Headline-эксперимент на потом: одиночный E4B с бю�
 
 | Что требует дизайн | Что есть сейчас | Приоритет |
 |---|---|---|
-| Харденинг контейнера: cap_drop ALL + точечные add-back, no-new-privileges | голый compose без ограничений | высокий, до длинных прогонов |
+| Харденинг контейнера: cap_drop ALL + точечные add-back, no-new-privileges | сделано: 9 возвращённых caps под apt/exec, NNP; офлайн-тест `tests/test_compose.py`. Живой прогон в Docker — за пользователем | — |
 | Изоляция LLM от контейнера | сделано: `--api-key` + смоук-проба без токена требует 401 | — |
 | `_meta.remaining_context_tokens` | нет, нужен токенизатор | средний |
 | Лимит памяти в токенах (400) | 1600 символов | средний |
@@ -563,7 +563,14 @@ Headline-эксперимент на потом: одиночный E4B с бю�
 Цена вопроса: даже 800 токенов конституции ≈ 0.15 s prefill, один раз на ход, против бюджета 100 s это меньше 0.5%. Жертвовать нечем.
 
 ### [SEC] — харденинг контейнера
-cap_drop ALL с точечными возвратами, no-new-privileges. До длинных прогонов.
+**Сделано (структурно).** `docker-compose.yml`: `cap_drop: [ALL]`,
+`security_opt: no-new-privileges`, и только аудированный add-back под работу
+агентов: `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `MKNOD`, `NET_RAW`,
+`SETFCAP`, `SETGID`, `SETUID` (apt/dpkg, работа с bind-mount, ping). Нет
+`privileged`, host network/pid/ipc/cgroup, docker.sock, `read_only` (ломает apt).
+Проверено статически: `tests/test_compose.py`. Живая проверка (apt install +
+`docker exec timeout` внутри ужесточённого контейнера) — пользователем при
+следующем запуске; при нехватке cap вернуть точечно.
 
 ### [SOCIAL] — чаты
 **Сделано.** `scripts/social.py` поверх SQLite (`state/chats.db`): `create_chat`,
