@@ -2029,6 +2029,13 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
     return "fixed"
 
 
+def _ctx_span(plan: dict) -> str:
+    """'5k-36k VRAM' - the range and what limits it."""
+    lo, hi = plan["ctx_safe"] // 1024, plan["ctx_max"] // 1024
+    span = f"{lo}k-{hi}k" if lo and lo < hi else f"{hi}k"
+    return f"{span} {plan['limited_by']}"
+
+
 def _fit_verdict(size_mib: int, meta: dict) -> str:
     """Short verdict for a table cell: what happens right now."""
     free = gpu_free_mib()
@@ -2041,7 +2048,7 @@ def _fit_verdict(size_mib: int, meta: dict) -> str:
         return "fits, KV n/a"
     if plan["ctx_max"] < MIN_CTX:
         return "does not fit"
-    return f"fits, {plan['ctx_max'] // 1024}k"
+    return f"fits, {_ctx_span(plan)}"
 
 
 def _idle_verdict(size_mib: int, meta: dict) -> str:
@@ -2054,7 +2061,7 @@ def _idle_verdict(size_mib: int, meta: dict) -> str:
         return "unknown"
     if plan["ctx_max"] < MIN_CTX:
         return "does not fit"
-    return f"{plan['ctx_max'] // 1024}k"
+    return _ctx_span(plan)
 
 
 def _store_model(cache: Cache, record: dict) -> None:
@@ -2237,7 +2244,8 @@ def phase_context(cache: Cache, args) -> str:
 
     answer = ask("Context length in tokens", str(default),
                  hint="number - must be a multiple of 1024; too large fails at start",
-                 default_note="the maximum that fits the free VRAM right now")
+                 default_note=f"the middle of the fitting range "
+                               f"({span}, limited by {plan['limited_by']})")
     try:
         chosen = int(answer)
     except ValueError:
