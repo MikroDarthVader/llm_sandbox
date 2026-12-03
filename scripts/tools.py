@@ -41,6 +41,8 @@ def execute_tool(name, args, clock, container, round_n,
                  agent="", state_dir="state", hard_cap=8000):
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
+    if not isinstance(args, dict):
+        return {"error": "tool arguments must be an object", "_meta": meta}
     if name.startswith("memory_"):
         import memory
         res = memory.apply(state_dir, agent, name, args)
@@ -49,8 +51,14 @@ def execute_tool(name, args, clock, container, round_n,
     if name != "run_bash":
         return {"error": f"unknown tool: {name}", "_meta": meta}
 
-    cmd = args.get("command", "")
-    limit = min(int(args.get("max_output_chars", 500)), hard_cap)
+    cmd = str(args.get("command") or "")
+    if not cmd.strip():
+        return {"error": "empty command", "_meta": meta}
+    try:
+        limit = int(args.get("max_output_chars", 500))
+    except (TypeError, ValueError):
+        limit = 500
+    limit = max(1, min(limit, hard_cap))
     t = clock.clamp(30.0)
     if t <= 0.05:
         return {"error": "turn budget exhausted", "_meta": meta}
@@ -69,6 +77,8 @@ def execute_tool(name, args, clock, container, round_n,
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or "") + (e.stderr or "")
         code, timed_out = None, True
+    except OSError as e:
+        return {"error": f"cannot run docker: {type(e).__name__}: {e}", "_meta": meta}
 
     res = {"output": out[:limit], "exit_code": code, "_meta": meta}
     if len(out) > limit:

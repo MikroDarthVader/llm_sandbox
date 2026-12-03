@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 CHAR_LIMIT = 1600  # ~400 tokens at ~4 chars/token; exact tokenizer later
@@ -19,9 +20,11 @@ def load(state_dir, agent):
 
 
 def save(state_dir, agent, data):
-    p = _path(state_dir, agent)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    path = _path(state_dir, agent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def used(data):

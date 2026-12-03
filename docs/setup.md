@@ -86,7 +86,7 @@ L1/L2-смоука и флагов LLM-проверок не существуе�
 
 Единственный владелец машинных полей; проектные поля — в `cfg.json`. Пишет только `setup.py`,
 рантайм читает; пересечения полей нет, склейка — `scripts/runner.py:load_cfg`
-(`scripts/runner.py:167-185`).
+(`scripts/runner.py:load_cfg`).
 
 - `_version = 3` (`CACHE_VERSION`, `setup.py:CACHE_VERSION`). Несовпадение версии очищает кеш в памяти, но файл
   не перезаписывается до первого `save` (`setup.py:Cache`).
@@ -111,7 +111,7 @@ L1/L2-смоука и флагов LLM-проверок не существуе�
 | переопределения | `device` (только `--device`); остальные флаги пишут ключи из групп выше |
 | служебный | `_version` |
 
-**Кто читает:** `port` — `scripts/runner.py:182-183` (единственное внешнее чтение; `cfg.json.llm`
+**Кто читает:** `port` — `scripts/runner.py:load_cfg` (единственное внешнее чтение; `cfg.json.llm`
 остаётся фолбэком для мира без `setup.json`). Остальные ключи читает только `setup.py`.
 
 **Write-only ключи (11):** `gpu_name`, `llama_cuda`, `llama_help_hash`, `llama_version_full`,

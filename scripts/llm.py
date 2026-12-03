@@ -7,6 +7,21 @@ import socket
 import time
 
 
+def server_ok(host: str, port: int, timeout: float = 3.0) -> bool:
+    """Is a llama-server answering /health? Used by run.py and the runner preflight."""
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            response.read()
+            return response.status == 200
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return False
+
+
 class LLMClient:
     def __init__(self, host: str, port: int):
         self.host, self.port = host, port
@@ -31,7 +46,9 @@ class LLMClient:
                  "tool_calls": [], "finish": None}
         text = []
         tcalls = []
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        # The handshake must respect the turn budget too, not only the stream.
+        timeout = max(0.05, clock.clamp(10.0))
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             conn.request("POST", "/v1/chat/completions",
                          body=json.dumps(body),
@@ -89,6 +106,8 @@ class LLMClient:
                     tc["function"]["arguments"] += fn.get("arguments") or ""
                     if fn.get("name") or fn.get("arguments"):
                         stats["tokens"] += 1
+        except (ConnectionError, http.client.HTTPException, socket.timeout) as exc:
+            raise RuntimeError(f"llama-server connection failed: {exc}") from exc
         finally:
             conn.close()
 

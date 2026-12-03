@@ -1,7 +1,6 @@
 {
   "seed": 42,
   "rounds": 2,
-  "agent_type": "llm",
   "budget": { "total_pool_s": 45.0 },
   "llm": {
     "host": "127.0.0.1",
@@ -12,9 +11,8 @@
     "top_k": 64
   },
   "agents": [
-    { "name": "Alice", "behavior": "fast" },
-    { "name": "Bob",   "behavior": "greedy" },
-    { "name": "Carol", "behavior": "idle" }
-  ],
-  "stub": { "action_min_s": 0.05, "action_max_s": 0.25, "fast_max_actions": 3 }
+    { "name": "Alice" },
+    { "name": "Bob" },
+    { "name": "Carol" }
+  ]
 }

@@ -24,6 +24,9 @@ def run_round(world: WorldState, agents: list, cfg: dict, log) -> RoundReport:
     alive = agents  # filtering by status comes later, with lifecycle
     n = len(alive)
     pool = float(cfg["budget"]["total_pool_s"])
+    if n == 0:
+        log.round_start(world.round, pool, 0.0, [])
+        return RoundReport(world.round, pool, 0.0, [])
     each = pool / n
 
     # Deterministic per-round shuffle: same seed + round -> same order.
@@ -37,7 +40,7 @@ def run_round(world: WorldState, agents: list, cfg: dict, log) -> RoundReport:
 
     for agent in order:
         clock = TurnClock(each)
-        log.turn_start(agent.name, getattr(agent, "behavior", "?"), each)
+        log.turn_start(agent.name, each)
         try:
             res = agent.take_turn(clock, world.round, log)
         except Exception as exc:                      # agent crashed

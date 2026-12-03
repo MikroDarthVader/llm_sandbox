@@ -59,7 +59,6 @@ class AgentState:
     name: str
     born_round: int = 0
     status: str = "active"          # active | terminating
-    behavior: str = "fast"          # stub-only, removed when LLM lands
 
 
 @dataclass
