@@ -22,7 +22,7 @@ class LLMAgent:
     """Tool loop: generate -> execute tool calls -> append results -> repeat."""
 
     def __init__(self, state, client, cfg, system_prompt, task, container,
-                 state_dir="state", agent_names=None):
+                 state_dir="state", agent_names=None, agent_states=None):
         self.name = state.name
         self.behavior = "llm"
         self._client = client
@@ -32,26 +32,36 @@ class LLMAgent:
         self._container = container
         self._state_dir = state_dir
         self._agent_names = list(agent_names) if agent_names is not None else None
+        self._agent_states = agent_states
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
         import json
         from tools import TOOLS_SCHEMA, execute_tool
 
         llm_cfg = self._cfg["llm"]
+        import gov
         import memory
         import social
         snapshot = memory.render(memory.load(self._state_dir, self.name))
         notifications = social.render_notifications(self._state_dir, self.name)
+        events = gov.render_events(self._state_dir, self.name, round_n)
+        open_proposals = gov.render_open_proposals(self._state_dir)
         bc = getattr(self, "broadcast", "")
-        user = f"Your name: {self.name}. Round {round_n}."
+        user = f"Your name: {self.name}. Round {round_n}. " \
+               f"Your budget: {clock.budget_s:.1f}s."
         if bc:
             user += f"\nMessage from the user: {bc}"
         user += f"\nTask: {self._task}"
-        system_content = self._system + "\n\n" + snapshot
+        sections = [self._system]
+        if events:
+            sections.append(events)
+        if open_proposals:
+            sections.append(open_proposals)
+        sections.append(snapshot)
         if notifications:
-            system_content += "\n\n" + notifications
+            sections.append(notifications)
         messages = [
-            {"role": "system", "content": system_content},
+            {"role": "system", "content": "\n\n".join(sections)},
             {"role": "user", "content": user},
         ]
         actions = 0
@@ -86,7 +96,9 @@ class LLMAgent:
                     res = execute_tool(tc["function"]["name"], args, clock,
                                        self._container, round_n,
                                        agent=self.name, state_dir=self._state_dir,
-                                       known_agents=self._agent_names)
+                                       known_agents=self._agent_names,
+                                       agent_states=self._agent_states,
+                                       cfg=self._cfg)
                     actions += 1
                     log.tool(self.name, tc["function"]["name"], args, res)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],

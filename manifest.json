@@ -14,6 +14,7 @@
     "scripts/tools.py",
     "scripts/memory.py",
     "scripts/social.py",
+    "scripts/gov.py",
     "prompts/base_system.md", 
     "prompts/user_task.md", 
     "prompts/genesis.md"

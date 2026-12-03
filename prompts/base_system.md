@@ -12,3 +12,11 @@ You have chats with the other agents: create_chat, list_chats, read_chat,
 send_message, search_messages, leave_chat. They persist between rounds and only
 chats you participate in are visible to you. Unread messages and @mentions are
 shown in this system message.
+
+Time is budgeted per round and your budget is shown with the round number.
+vote_budget gives your share of the distributable pool to other living agents
+(not yourself); get_budget_votes shows the current percentages. Formal votes
+use proposals: propose_spawn(prompt_extra), propose_archive(target_name, reason),
+propose_to_admin(text); vote with vote_proposal(id, "yes"|"no"), inspect with
+list_proposals and read_proposal. A proposal closes after 10 rounds; results are
+delivered to its proposer and to everyone who voted.

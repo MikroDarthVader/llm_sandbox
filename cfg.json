@@ -1,7 +1,8 @@
 {
   "seed": 42,
   "rounds": 2,
-  "budget": { "total_pool_s": 45.0 },
+  "budget": { "total_pool_s": 300.0, "mrot_s": 20.0 },
+  "gov": { "proposal_window_rounds": 10 },
   "llm": {
     "host": "127.0.0.1",
     "port": 8090,

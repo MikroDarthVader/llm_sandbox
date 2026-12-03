@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 import agents                    # noqa: E402
 import core                      # noqa: E402
+import gov                       # noqa: E402
 import llm                       # noqa: E402
 import memory                    # noqa: E402
 import round as round_mod        # noqa: E402
@@ -453,11 +454,14 @@ tool_dir = workdir()
 clock = core.TurnClock(10.0)
 
 schema_names = {entry["function"]["name"] for entry in tools.TOOLS_SCHEMA}
-check("tools: schema advertises the container, memory and chat tools",
+check("tools: schema advertises the container, memory, chat and gov tools",
       schema_names == {"run_bash", "memory_add", "memory_update",
                        "memory_delete", "create_chat", "list_chats",
                        "read_chat", "send_message", "search_messages",
-                       "leave_chat"}, schema_names)
+                       "leave_chat", "vote_budget", "get_budget_votes",
+                       "propose_spawn", "propose_archive", "propose_to_admin",
+                       "list_proposals", "read_proposal", "vote_proposal"},
+      schema_names)
 
 res = tools.execute_tool("memory_add", {"text": "via tool"}, clock,
                          "sandbox", 4, agent="Alice", state_dir=tool_dir)
@@ -914,6 +918,100 @@ check("agent: unread chats are in the system message",
       system_text[-160:])
 check("agent: the roster is kept for chat validation",
       notified._agent_names == ["Alice", "Bob"], notified._agent_names)
+
+
+# --- 10. GOV: budget votes, proposals and the round wiring ----------------
+print("\n-- gov --")
+gov_state = workdir()
+gov_cfg = {"seed": 3, "budget": {"total_pool_s": 300.0, "mrot_s": 20.0},
+           "gov": {"proposal_window_rounds": 10}}
+gov_states = [core.AgentState("Alice"), core.AgentState("Bob"),
+              core.AgentState("Carol")]
+gov_clock = core.TurnClock(50.0)
+roster = [s.name for s in gov_states]
+
+voted = tools.execute_tool("vote_budget", {"names": ["Bob"]}, gov_clock,
+                           "container", 1, agent="Alice",
+                           state_dir=str(gov_state), cfg=gov_cfg,
+                           agent_states=gov_states)
+check("gov: vote_budget tool records the vote", voted.get("ok") is True, voted)
+votes = tools.execute_tool("get_budget_votes", {}, gov_clock, "container", 1,
+                           agent="Bob", state_dir=str(gov_state), cfg=gov_cfg,
+                           agent_states=gov_states)
+check("gov: get_budget_votes shows percentages summing to 100",
+      abs(sum(votes["percentages"].values()) - 100.0) < 0.2,
+      votes["percentages"])
+check("gov: vote is anonymous from the other side",
+      votes.get("your_vote") is None, votes.get("your_vote"))
+
+props = tools.execute_tool("propose_archive",
+                           {"target_name": "Carol", "reason": "quiet"},
+                           gov_clock, "container", 2, agent="Alice",
+                           state_dir=str(gov_state), cfg=gov_cfg,
+                           agent_states=gov_states)
+check("gov: propose_archive returns an id and closing round",
+      "proposal_id" in props and "closes_round" in props, props)
+voted2 = tools.execute_tool("vote_proposal",
+                            {"proposal_id": props["proposal_id"],
+                             "decision": "yes"}, gov_clock, "container", 2,
+                            agent="Bob", state_dir=str(gov_state),
+                            cfg=gov_cfg, agent_states=gov_states)
+check("gov: vote_proposal records a yes", voted2.get("ok") is True, voted2)
+listing = tools.execute_tool("list_proposals", {}, gov_clock, "container", 2,
+                             agent="Bob", state_dir=str(gov_state),
+                             cfg=gov_cfg, agent_states=gov_states)
+check("gov: open proposal listed with counts",
+      listing["proposals"] and listing["proposals"][0]["yes"] == 2,
+      listing["proposals"])
+
+# Round budgets come from the previous round's votes (round 2 <- round 1).
+run_world = core.WorldState(round=2, agents=gov_states)
+run_log = RecordingLog()
+run_agents = [FakeAgent("Alice"), FakeAgent("Bob"), FakeAgent("Carol")]
+run_report = round_mod.run_round(run_world, run_agents, gov_cfg, run_log,
+                                 state_dir=str(gov_state))
+clocks = {a.name: a.clocks[0].budget_s for a in run_agents}
+check("gov: voted agent gets a larger budget",
+      clocks["Bob"] > clocks["Alice"] and clocks["Bob"] > clocks["Carol"],
+      clocks)
+check("gov: budgets still sum to the pool",
+      abs(sum(clocks.values()) - 300.0) < 0.05, clocks)
+check("gov: round report uses the allocated pool",
+      abs(run_report.pool_s - 300.0) < 0.05, run_report.pool_s)
+
+
+# --- 11. GOV: events and open proposals in the system message ------------
+gov_state2 = workdir()
+window_cfg = {"seed": 3, "budget": {"total_pool_s": 300.0, "mrot_s": 20.0},
+              "gov": {"proposal_window_rounds": 0}, "llm": {}}
+states2 = [core.AgentState("Alice"), core.AgentState("Bob"),
+           core.AgentState("Carol")]
+accepted = gov.propose_archive(str(gov_state2), "Alice", 2, "Carol", "quiet",
+                               {s.name: s.status for s in states2}, window=0)
+gov.vote_proposal(str(gov_state2), "Bob", accepted["proposal_id"], "yes")
+gov.close_round(str(gov_state2), [s.name for s in states2], 2)
+world2 = core.WorldState(round=3, agents=states2)
+applied = gov.begin_round(str(gov_state2), world2, 3, window_cfg)
+check("gov: passed archive is applied at round start",
+      any("terminating" in a.status for a in world2.agents) and applied, applied)
+gov.propose_spawn(str(gov_state2), "Bob", 3, "helper", [s.name for s in states2],
+                  300, 20, window=10)
+
+capture2 = _CapturingClient()
+gov_agent = agents.LLMAgent(core.AgentState("Alice"), capture2, window_cfg,
+                            "SYSTEM", "TASK", "container",
+                            state_dir=str(gov_state2), agent_names=roster,
+                            agent_states=states2)
+gov_agent.take_turn(core.TurnClock(42.0), 3, _RecordingLog())
+system_text = capture2.messages[0]["content"]
+user_text = capture2.messages[1]["content"]
+check("gov: events of the round reach the system message",
+      "Events since your last turn:" in system_text
+      and "applied:" in system_text, system_text[-200:])
+check("gov: open proposals reach the system message",
+      "Open proposals:" in system_text, system_text[-200:])
+check("gov: the agent sees its budget in the turn message",
+      "Your budget: 42.0s" in user_text, user_text[:120])
 
 
 # --- summary -------------------------------------------------------------

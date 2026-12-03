@@ -82,6 +82,11 @@ class Logger:
             print(f"\n      [tool {tool}: {cmd} -> exit={res.get('exit_code')} out={out!r}]")
         self._j("tool", agent=name, tool=tool, args=args, res=res)
 
+    def gov(self, text):
+        """Proposal/budget events that are not tied to one agent action."""
+        print(f"\n      [gov: {text}]")
+        self._j("gov", text=text)
+
     def turn_end(self, r):
         tag = "done" if r.ended_by == "done" else r.ended_by.upper()
         line = (f"  - {r.agent}: {tag} | {r.elapsed_s:.2f}s used "
@@ -202,6 +207,7 @@ def main():
     cfg = load_cfg()
     log = Logger()
     world = load_world(cfg)
+    import gov
 
     from llm import LLMClient
     from agents import LLMAgent
@@ -217,7 +223,8 @@ def main():
     container = os.environ.get("CONTAINER_NAME", "")
     agent_names = [s.name for s in world.agents]
     agents = [LLMAgent(s, client, cfg, system, task, container,
-                       agent_names=agent_names) for s in world.agents]
+                       agent_names=agent_names,
+                       agent_states=world.agents) for s in world.agents]
 
     signal.signal(signal.SIGINT, _sigint)
     reports = []
@@ -225,12 +232,19 @@ def main():
     try:
         while world.round < total:
             world.round += 1
+            # GOV phase 0: apply passed proposals, deliver last round's results.
+            for line in gov.begin_round(STATE, world, world.round, cfg):
+                log.gov(line)
             bc = load_broadcast(world.round)
             for a in agents:
                 a.broadcast = bc        # LLMAgent prepends it to the user message
             if bc:
                 print(f"[broadcast for round {world.round}: {bc[:80]!r}]")
-            reports.append(run_round(world, agents, cfg, log))
+            reports.append(run_round(world, agents, cfg, log, state_dir=STATE))
+            # GOV close: quorum/majority, anonymous results for the next round.
+            for line in gov.close_round(STATE, [a.name for a in world.agents],
+                                        world.round):
+                log.gov(line)
             save_world(world)
             if _stop["flag"] or cfg.get("pause_each_round", False):
                 _stop["flag"] = False

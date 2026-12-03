@@ -65,6 +65,67 @@ CHAT_TOOLS_SCHEMA = [
             "required": ["chat_id"]}}},
 ]
 
+GOV_TOOLS_SCHEMA = [
+    {"type": "function", "function": {
+        "name": "vote_budget",
+        "description": "Give your share of the round's distributable time to "
+                       "other living agents. You cannot vote for yourself and "
+                       "cannot change the vote; it decides the next round's "
+                       "budgets. An unused vote is spread over everyone.",
+        "parameters": {"type": "object", "properties": {
+            "names": {"type": "array", "items": {"type": "string"},
+                      "description": "agents to give your share to"}},
+            "required": ["names"]}}},
+    {"type": "function", "function": {
+        "name": "get_budget_votes",
+        "description": "Current percentages of the distributable pool per agent "
+                       "and your own vote.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "propose_spawn",
+        "description": "Propose adding a new agent with a sponsor prompt. "
+                       "The proposal is voted on by the others; its id is "
+                       "returned together with the round it closes.",
+        "parameters": {"type": "object", "properties": {
+            "prompt_extra": {"type": "string",
+                             "description": "text for the new agent's prompt"}},
+            "required": ["prompt_extra"]}}},
+    {"type": "function", "function": {
+        "name": "propose_archive",
+        "description": "Propose making another agent terminating (grace period "
+                       "first). The reason is shown to voters.",
+        "parameters": {"type": "object", "properties": {
+            "target_name": {"type": "string"},
+            "reason": {"type": "string"}},
+            "required": ["target_name", "reason"]}}},
+    {"type": "function", "function": {
+        "name": "propose_to_admin",
+        "description": "Propose a collective message to the user/admin. "
+                       "Limited to 500 tokens.",
+        "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}},
+            "required": ["text"]}}},
+    {"type": "function", "function": {
+        "name": "list_proposals",
+        "description": "Open proposals with their authors and vote counts.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "read_proposal",
+        "description": "One proposal: params, anonymous vote counts, status and "
+                       "the closing round.",
+        "parameters": {"type": "object", "properties": {
+            "proposal_id": {"type": "integer"}},
+            "required": ["proposal_id"]}}},
+    {"type": "function", "function": {
+        "name": "vote_proposal",
+        "description": "Vote yes or no on an open proposal. One vote per "
+                       "proposal, cannot be changed.",
+        "parameters": {"type": "object", "properties": {
+            "proposal_id": {"type": "integer"},
+            "decision": {"type": "string", "enum": ["yes", "no"]}},
+            "required": ["proposal_id", "decision"]}}},
+]
+
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
         "name": "run_bash",
@@ -95,11 +156,12 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object",
                        "properties": {"id": {"type": "integer"}},
                        "required": ["id"]}}}
-] + CHAT_TOOLS_SCHEMA
+] + CHAT_TOOLS_SCHEMA + GOV_TOOLS_SCHEMA
 
 
 def execute_tool(name, args, clock, container, round_n,
-                 agent="", state_dir="state", hard_cap=8000, known_agents=None):
+                 agent="", state_dir="state", hard_cap=8000, known_agents=None,
+                 agent_states=None, cfg=None):
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
     if name.startswith("memory_"):
@@ -112,6 +174,15 @@ def execute_tool(name, args, clock, container, round_n,
         import social
         res = social.apply(state_dir, agent, name, args, round_n=round_n,
                            known_agents=known_agents)
+        res["_meta"] = meta
+        return res
+    if name in ("vote_budget", "get_budget_votes", "propose_spawn",
+                "propose_archive", "propose_to_admin", "list_proposals",
+                "read_proposal", "vote_proposal"):
+        import gov
+        res = gov.apply(state_dir, agent, name, args, round_n=round_n,
+                        known_agents=known_agents, agent_states=agent_states,
+                        cfg=cfg)
         res["_meta"] = meta
         return res
     if name != "run_bash":

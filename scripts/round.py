@@ -5,6 +5,7 @@ import random
 import time
 from dataclasses import dataclass
 
+import gov
 from core import TurnClock, TurnResult, WorldState
 
 
@@ -20,10 +21,19 @@ class RoundReport:
         return max(0.0, self.pool_s - self.wall_s)
 
 
-def run_round(world: WorldState, agents: list, cfg: dict, log) -> RoundReport:
+def run_round(world: WorldState, agents: list, cfg: dict, log,
+              state_dir="state") -> RoundReport:
     alive = agents  # filtering by status comes later, with lifecycle
     n = len(alive)
-    pool = float(cfg["budget"]["total_pool_s"])
+    budget_cfg = cfg.get("budget") or {}
+    pool = float(budget_cfg["total_pool_s"])
+    mrot = float(budget_cfg.get("mrot_s", gov.DEFAULT_MROT_S))
+    # GOV: budgets come from the previous round's votes; equal split otherwise.
+    budgets = gov.allocate(state_dir, world.round, [a.name for a in alive],
+                           pool, mrot)
+    if not budgets:
+        budgets = {a.name: pool / n for a in alive}
+    pool = round(sum(budgets.values()), 3)
     each = pool / n
 
     # Deterministic per-round shuffle: same seed + round -> same order.
@@ -36,12 +46,13 @@ def run_round(world: WorldState, agents: list, cfg: dict, log) -> RoundReport:
     results: list[TurnResult] = []
 
     for agent in order:
-        clock = TurnClock(each)
-        log.turn_start(agent.name, getattr(agent, "behavior", "?"), each)
+        agent_budget = float(budgets.get(agent.name, each))
+        clock = TurnClock(agent_budget)
+        log.turn_start(agent.name, getattr(agent, "behavior", "?"), agent_budget)
         try:
             res = agent.take_turn(clock, world.round, log)
         except Exception as exc:                      # agent crashed
-            res = TurnResult(agent.name, each, clock.elapsed(), "error",
+            res = TurnResult(agent.name, agent_budget, clock.elapsed(), "error",
                              note=f"{type(exc).__name__}: {exc}")
         results.append(res)
         log.turn_end(res)
