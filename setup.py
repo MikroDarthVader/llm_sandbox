@@ -1155,7 +1155,8 @@ def phase_docker(cache: Cache, args) -> str:
                 return "fail"
         cache.set("docker", found)
         docker = found
-        status = "fixed"
+        # --check only discovered the path; nothing was repaired, so it is not "fixed"
+        status = "ok" if args.check else "fixed"
         log(f"docker: {docker}")
 
     state, detail = docker_state(docker)
