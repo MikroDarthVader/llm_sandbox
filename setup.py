@@ -306,6 +306,66 @@ def _progress_tail(got: int, total: int, speed: float) -> str:
     return f"{got // MIB} MiB {speed:5.1f} MiB/s"
 
 
+class Progress:
+    """Reports a long operation without guessing about the terminal.
+
+    In a real console the line is redrawn with \\r. Under mintty (Git Bash) or
+    any pipe sys.stdout.isatty() is False, so redrawing would produce nothing:
+    there a fresh line is printed every few seconds instead.
+    """
+
+    def __init__(self, label: str, total: int = 0, *, min_interval: float = 2.0):
+        self.label = label
+        self.total = total
+        self.tty = sys.stdout.isatty()
+        self.min_interval = min_interval
+        self._last = 0.0
+        self._t0 = time.monotonic()
+
+    def update(self, done: int, total: int | None = None) -> None:
+        if total:
+            self.total = total
+        now = time.monotonic()
+        if now - self._last < self.min_interval:
+            return
+        self._last = now
+        elapsed = max(0.001, now - self._t0)
+        speed = done / MIB / elapsed
+        if self.total:
+            text = (f"{self.label}: {done // MIB}/{self.total // MIB} MiB "
+                    f"({100.0 * done / self.total:4.1f}%) {speed:5.1f} MiB/s")
+        else:
+            text = f"{self.label}: {done // MIB} MiB {speed:5.1f} MiB/s"
+        self._write(text)
+
+    def finish(self, done: int, note: str = "") -> None:
+        elapsed = max(0.001, time.monotonic() - self._t0)
+        speed = done / MIB / elapsed
+        text = (f"{self.label}: {done // MIB} MiB in {elapsed:.0f}s "
+                f"({speed:.1f} MiB/s){note}")
+        if self.tty:
+            sys.stdout.write(f"\r    {text}\n")
+            sys.stdout.flush()
+        else:
+            print(f"    {text}", flush=True)
+
+    def _write(self, text: str) -> None:
+        if self.tty:
+            sys.stdout.write(f"\r    {text}")
+        else:
+            print(f"    {text}", flush=True)
+        sys.stdout.flush()
+
+
+def status(text: str, *, tty_suffix: str = "") -> None:
+    """One progress line for an operation without a byte counter."""
+    if sys.stdout.isatty():
+        sys.stdout.write(f"\r    {text}{tty_suffix}")
+        sys.stdout.flush()
+    else:
+        print(f"    {text}", flush=True)
+
+
 def download_to(url: str, dest: Path, *, timeout: float = 900,
                 progress: bool = True) -> int:
     """Download to a file with Range resume. Returns the final size.
@@ -330,7 +390,9 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
                     if mode == "wb":
                         have = 0
                     total = have + int(resp.headers.get("Content-Length") or 0)
-                    started = time.monotonic()
+                    bar = Progress(dest.name, total) if progress else None
+                    if bar:
+                        bar.update(have, total)
                     got = have
                     with dest.open(mode) as fh:
                         while True:
@@ -339,15 +401,10 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
                                 break
                             fh.write(chunk)
                             got += len(chunk)
-                            if progress and sys.stdout.isatty():
-                                speed = (got - have) / MIB / max(
-                                    0.001, time.monotonic() - started)
-                                sys.stdout.write(
-                                    f"\r    {_progress_tail(got, total, speed)}")
-                                sys.stdout.flush()
-                    if progress and sys.stdout.isatty():
-                        sys.stdout.write("\n")
-                        sys.stdout.flush()
+                            if bar:
+                                bar.update(got)
+                    if bar:
+                        bar.finish(got)
                     return dest.stat().st_size
             except ssl.SSLCertVerificationError as exc:
                 errors.append(f"{cand}: cert ({str(exc)[:60]})")
@@ -1128,8 +1185,8 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         if docker_alive(docker):
             log(f"daemon is up after {(i + 1) * 5}s")
             return True
-        sys.stdout.write(f"\r    waiting for the daemon... {(i + 1) * 5}s")
-        sys.stdout.flush()
+        sys.stdout.write("\n") if sys.stdout.isatty() else None
+        status(f"waiting for the Docker daemon... {(i + 1) * 5}s")
     sys.stdout.write("\n")
     log("daemon did not come up within 300s", "ERROR")
     log("on a fresh install Docker Desktop may first ask for the WSL2 update or "
