@@ -24,7 +24,8 @@ PREVIEW_CHARS = 80            # ~20 tokens in system-message previews
 
 TOOL_NAMES = ("vote_budget", "get_budget_votes", "propose_spawn",
               "propose_archive", "propose_to_admin", "list_proposals",
-              "read_proposal", "vote_proposal")
+              "read_proposal", "vote_proposal", "list_agents", "read_state",
+              "get_budget")
 
 _VALID_KINDS = {"spawn", "archive", "admin"}
 _ALIVE = ("active", "terminating")
@@ -491,11 +492,55 @@ def render_open_proposals(state_dir) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# State queries (design XI): roster, round situation, turn clock
+# --------------------------------------------------------------------------- #
+
+def list_agents(agent_states=None, known_agents=None) -> dict:
+    """The team roster, so an agent can address the others by their real names."""
+    if agent_states:
+        roster = [{"name": state.name,
+                   "born_round": int(getattr(state, "born_round", 0)),
+                   "status": getattr(state, "status", "active")}
+                  for state in agent_states]
+    else:
+        roster = [{"name": name, "born_round": 0, "status": "active"}
+                  for name in (known_agents or [])]
+    return {"agents": roster}
+
+
+def get_budget_clock(clock) -> dict:
+    if clock is None:
+        return _error("no turn clock")
+    return {"remaining_s": round(clock.remaining(), 2),
+            "elapsed_s": round(clock.elapsed(), 2)}
+
+
+def read_state(state_dir, agent, round_n, clock=None,
+               total_pool_s=DEFAULT_TOTAL_POOL_S, agent_states=None,
+               known_agents=None) -> dict:
+    statuses = {state.name: state.status for state in (agent_states or [])}
+    if not statuses:
+        statuses = {name: "active" for name in (known_agents or [])}
+    data = _load(state_dir)
+    open_proposals = sum(1 for proposal in data.get("proposals", [])
+                         if proposal.get("status") == "open")
+    import social
+    return {"round": int(round_n),
+            "your_budget_s": round(clock.budget_s, 2) if clock else None,
+            "pool_total": total_pool_s,
+            "active": sum(1 for status in statuses.values() if status == "active"),
+            "terminating": sum(1 for status in statuses.values()
+                               if status == "terminating"),
+            "open_proposals": open_proposals,
+            "unread_chats": social.unread_counts(state_dir, agent)}
+
+
+# --------------------------------------------------------------------------- #
 # Tool dispatcher (same shape as memory.apply / social.apply)
 # --------------------------------------------------------------------------- #
 
 def apply(state_dir, agent, op, args, round_n=0, known_agents=None,
-          agent_states=None, cfg=None):
+          agent_states=None, cfg=None, clock=None):
     cfg = cfg or {}
     budget = cfg.get("budget") or {}
     total = float(budget.get("total_pool_s", DEFAULT_TOTAL_POOL_S))
@@ -528,4 +573,11 @@ def apply(state_dir, agent, op, args, round_n=0, known_agents=None,
     if op == "vote_proposal":
         return vote_proposal(state_dir, agent, args.get("proposal_id"),
                              args.get("decision"))
+    if op == "list_agents":
+        return list_agents(agent_states, known_agents)
+    if op == "get_budget":
+        return get_budget_clock(clock)
+    if op == "read_state":
+        return read_state(state_dir, agent, round_n, clock, total,
+                          agent_states, known_agents)
     return _error(f"unknown gov op: {op}")

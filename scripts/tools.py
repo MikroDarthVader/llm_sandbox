@@ -17,7 +17,8 @@ CHAT_TOOLS_SCHEMA = [
                        "a duplicate anyway.",
         "parameters": {"type": "object", "properties": {
             "participants": {"type": "array", "items": {"type": "string"},
-                             "description": "agent names, without your own"},
+                             "description": "agent names from list_agents, "
+                                            "without your own"},
             "title": {"type": "string"},
             "force": {"type": "boolean", "description": "allow a duplicate"}},
             "required": ["participants", "title"]}}},
@@ -74,7 +75,7 @@ GOV_TOOLS_SCHEMA = [
                        "budgets. An unused vote is spread over everyone.",
         "parameters": {"type": "object", "properties": {
             "names": {"type": "array", "items": {"type": "string"},
-                      "description": "agents to give your share to"}},
+                      "description": "agent names from list_agents"}},
             "required": ["names"]}}},
     {"type": "function", "function": {
         "name": "get_budget_votes",
@@ -126,6 +127,24 @@ GOV_TOOLS_SCHEMA = [
             "required": ["proposal_id", "decision"]}}},
 ]
 
+STATE_TOOLS_SCHEMA = [
+    {"type": "function", "function": {
+        "name": "list_agents",
+        "description": "List the agents in the world: names, birth round and "
+                       "status. Use these names in chats and votes.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "read_state",
+        "description": "This round at a glance: round number, your budget, pool "
+                       "total, active/terminating counts, open proposals, unread "
+                       "chats.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "get_budget",
+        "description": "Remaining and elapsed seconds of your current turn.",
+        "parameters": {"type": "object", "properties": {}}}},
+]
+
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
         "name": "run_bash",
@@ -156,7 +175,7 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object",
                        "properties": {"id": {"type": "integer"}},
                        "required": ["id"]}}}
-] + CHAT_TOOLS_SCHEMA + GOV_TOOLS_SCHEMA
+] + CHAT_TOOLS_SCHEMA + GOV_TOOLS_SCHEMA + STATE_TOOLS_SCHEMA
 
 
 def execute_tool(name, args, clock, container, round_n,
@@ -178,11 +197,12 @@ def execute_tool(name, args, clock, container, round_n,
         return res
     if name in ("vote_budget", "get_budget_votes", "propose_spawn",
                 "propose_archive", "propose_to_admin", "list_proposals",
-                "read_proposal", "vote_proposal"):
+                "read_proposal", "vote_proposal", "list_agents", "read_state",
+                "get_budget"):
         import gov
         res = gov.apply(state_dir, agent, name, args, round_n=round_n,
                         known_agents=known_agents, agent_states=agent_states,
-                        cfg=cfg)
+                        cfg=cfg, clock=clock)
         res["_meta"] = meta
         return res
     if name != "run_bash":

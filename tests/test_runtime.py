@@ -460,7 +460,8 @@ check("tools: schema advertises the container, memory, chat and gov tools",
                        "read_chat", "send_message", "search_messages",
                        "leave_chat", "vote_budget", "get_budget_votes",
                        "propose_spawn", "propose_archive", "propose_to_admin",
-                       "list_proposals", "read_proposal", "vote_proposal"},
+                       "list_proposals", "read_proposal", "vote_proposal",
+                       "list_agents", "read_state", "get_budget"},
       schema_names)
 
 res = tools.execute_tool("memory_add", {"text": "via tool"}, clock,
@@ -1012,6 +1013,35 @@ check("gov: open proposals reach the system message",
       "Open proposals:" in system_text, system_text[-200:])
 check("gov: the agent sees its budget in the turn message",
       "Your budget: 42.0s" in user_text, user_text[:120])
+
+
+# --- 12. State tools: roster, round summary, turn clock -------------------
+state_dir3 = workdir()
+states3 = [core.AgentState("Alice", born_round=0),
+           core.AgentState("Bob", born_round=2, status="terminating")]
+state_cfg = {"budget": {"total_pool_s": 300.0, "mrot_s": 20.0}, "llm": {},
+             "gov": {"proposal_window_rounds": 10}}
+clock3 = core.TurnClock(7.0)
+roster = tools.execute_tool("list_agents", {}, clock3, "c", 2, agent="Alice",
+                            state_dir=str(state_dir3), cfg=state_cfg,
+                            agent_states=states3)
+check("state: list_agents returns real names, birth round and status",
+      [(a["name"], a["born_round"], a["status"]) for a in roster["agents"]]
+      == [("Alice", 0, "active"), ("Bob", 2, "terminating")], roster)
+turn = tools.execute_tool("get_budget", {}, clock3, "c", 2, agent="Alice",
+                          state_dir=str(state_dir3), cfg=state_cfg,
+                          agent_states=states3)
+check("state: get_budget reports remaining/elapsed of the turn",
+      turn["remaining_s"] <= 7.0 and turn["elapsed_s"] >= 0.0, turn)
+summary = tools.execute_tool("read_state", {}, clock3, "c", 2, agent="Alice",
+                             state_dir=str(state_dir3), cfg=state_cfg,
+                             agent_states=states3)
+check("state: read_state summarizes the round",
+      summary["round"] == 2 and summary["pool_total"] == 300.0
+      and summary["active"] == 1 and summary["terminating"] == 1
+      and isinstance(summary["unread_chats"], dict)
+      and "open_proposals" in summary and summary["your_budget_s"] == 7.0,
+      summary)
 
 
 # --- summary -------------------------------------------------------------
