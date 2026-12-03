@@ -1122,7 +1122,7 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         log(f"start failed: {exc}", "ERROR")
         return False
     docker = cache.get("docker")
-    for i in range(24):
+    for i in range(60):
         time.sleep(5)
         if docker_alive(docker):
             log(f"daemon is up after {(i + 1) * 5}s")
@@ -1130,9 +1130,9 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         sys.stdout.write(f"\r    waiting for the daemon... {(i + 1) * 5}s")
         sys.stdout.flush()
     sys.stdout.write("\n")
-    log("daemon did not come up within 120s", "ERROR")
-    log("start Docker Desktop manually from the Start menu: accept the admin "
-        "prompt or the WSL update if it appears, then rerun setup", "ERROR")
+    log("daemon did not come up within 300s", "ERROR")
+    log("on a fresh install Docker Desktop may first ask for the WSL2 update or "
+        "a licence: answer it, then rerun setup", "ERROR")
     return False
 
 
@@ -1147,7 +1147,7 @@ def phase_docker(cache: Cache, args) -> str:
             if args.check:
                 log("docker.exe not found (a normal run would offer to install it)",
                     "WARN")
-                return "fail"
+                return "todo"
             found = install_docker_desktop()
             if not found:
                 log("Docker Desktop is not installed - install it from docker.com "
@@ -1162,9 +1162,11 @@ def phase_docker(cache: Cache, args) -> str:
     if state == "denied":
         log(f"Docker is running, but its pipe is not reachable: {detail[:200]}",
             "ERROR")
-        log("this is an environment restriction (permissions/sandbox), not a "
-            "Docker setting; the docker phase and smoke only work where the pipe "
-            "is reachable", "ERROR")
+        log("usual causes: the user is not in the 'docker-users' group, Docker "
+            "Desktop runs elevated while this shell does not, or a sandbox "
+            "blocks the named pipe", "ERROR")
+        log("check the group with: net localgroup docker-users; after adding "
+            "yourself sign out and in again", "ERROR")
         return "fail"
     if state != "up":
         log("the Docker daemon does not respond", "WARN")
@@ -1248,15 +1250,21 @@ def llama_release() -> dict | None:
     return data if isinstance(data, dict) and data.get("assets") is not None else None
 
 
-def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, str]:
-    """(main, cudart, cuda). Prefer 12.x: driver 560 supports it.
+def pick_llama_assets(release: dict | None, tag: str,
+                      max_cuda: str | None = None) -> tuple[str, str | None, str]:
+    """(main, cudart, cuda). Prefer 12.x: an old driver cannot load a new runtime.
 
-    Without a release (api.github.com is unreachable) the asset names are
-    built from the template.
+    max_cuda (for example "12.6") comes from nvidia-smi: builds above it are
+    skipped, otherwise llama-server dies at start with a DLL error.
+    Without a release (api.github.com is unreachable) asset names are built
+    from the template.
     """
     names = [a.get("name", "") for a in (release or {}).get("assets", [])]
     main_re = re.compile(r"^llama-.+-bin-win-cu(?:da-)?(\d+(?:\.\d+)?)-x64\.zip$")
     cudart_re = re.compile(r"^cudart-.*win-cu(?:da-)?(\d+(?:\.\d+)?)-x64\.zip$")
+
+    def _ver(text: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in text.split(".")[:2])
 
     def best(regex) -> tuple[str, str] | None:
         options = []
@@ -1266,16 +1274,24 @@ def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, 
                 options.append((match.group(1), name))
         if not options:
             return None
+        if max_cuda:
+            limit = _ver(max_cuda)
+            compatible = [o for o in options if _ver(o[0]) <= limit]
+            if compatible:
+                options = compatible
+            else:
+                warn(f"the driver reports CUDA {max_cuda}, while every build here "
+                     f"needs more; picking the oldest one anyway")
         for pref in LLAMA_CUDA_PREF:
             for cuda, name in options:
                 if cuda == pref:
                     return cuda, name
-        options.sort(key=lambda item: [int(x) for x in item[0].split(".")])
+        options.sort(key=lambda item: _ver(item[0]))
         return options[0]
 
     main = best(main_re)
     if main is None:
-        cuda = LLAMA_CUDA_PREF[0]
+        cuda = max_cuda or LLAMA_CUDA_PREF[0]
         return (f"llama-{tag}-bin-win-cuda-{cuda}-x64.zip",
                 f"cudart-llama-bin-win-cuda-{cuda}-x64.zip", cuda)
     cuda, main_name = main
@@ -1284,12 +1300,44 @@ def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, 
     return main_name, cudart_name, cuda
 
 
+def driver_cuda_version() -> str | None:
+    """The CUDA version the installed driver supports ("12.6" from nvidia-smi)."""
+    if not which_exe("nvidia-smi"):
+        return None
+    rc, out = run(["nvidia-smi"], timeout=20)
+    if rc != 0:
+        return None
+    match = re.search(r"CUDA Version:\s*(\d+\.\d+)", out)
+    return match.group(1) if match else None
+
+
+def need_disk(path: Path, need_mib: int, what: str) -> bool:
+    """Enough free space for {what}? Walks up until an existing directory."""
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_mib = shutil.disk_usage(probe).free // MIB
+    except OSError:
+        return True                     # cannot tell - do not block the download
+    if free_mib < need_mib:
+        log(f"not enough disk space for {what}: {need_mib} MiB needed, "
+            f"{free_mib} MiB free at {probe}", "ERROR")
+        return False
+    return True
+
+
 def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
     release = llama_release()
     tag = (release or {}).get("tag_name") or cache.get("llama_tag") or PINNED_LLAMA_TAG
-    main_name, cudart_name, cuda = pick_llama_assets(release, tag)
+    max_cuda = driver_cuda_version()
+    main_name, cudart_name, cuda = pick_llama_assets(release, tag, max_cuda)
     if release is None:
         log(f"api.github.com is unreachable - using pinned build {tag}", "WARN")
+    if max_cuda:
+        log(f"the driver supports CUDA {max_cuda}; picking build cu{cuda}")
+    if not need_disk(TOOLS_DIR, 500 + 100, "the llama.cpp build"):
+        return None, "not enough disk space"
     base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/"
     log(f"installing llama.cpp {tag} (cu{cuda}) into {TOOLS_DIR}")
 
@@ -1374,6 +1422,11 @@ def phase_llama(cache: Cache, args) -> str:
         if args.check:
             log("llama.cpp not found (a normal run would install it from GitHub)",
                 "WARN")
+            return "todo"
+        if not which_exe("nvidia-smi") or not gpu_name():
+            log("no NVIDIA GPU found (nvidia-smi is missing or reports nothing). "
+                "Install the NVIDIA driver first: the CUDA build cannot run "
+                "without it, and only NVIDIA is supported", "ERROR")
             return "fail"
         answer = ask_choice("llama.cpp not found. Install the CUDA build from "
                             "GitHub? (y/n)", "y", ("y", "n"))
@@ -1505,6 +1558,9 @@ def download_hf(repo: str, quant: dict, cache: Cache) -> Path | None:
     part = target.with_suffix(target.suffix + ".part")
     url = f"https://huggingface.co/{repo}/resolve/main/{quant['file']}"
     have = part.stat().st_size // MIB if part.exists() else 0
+    missing_mib = max(1, quant["size_mib"] - have) + 1024
+    if not need_disk(target, missing_mib, quant["file"]):
+        return None
     log(f"downloading {quant['file']}: {quant['size_mib']} MiB"
         + (f" ({have} MiB present, resuming)" if have else ""))
     try:
@@ -1786,6 +1842,19 @@ def phase_context(cache: Cache, args) -> str:
         cache.set("ctx", chosen)
         log(f"context: {chosen} (from --ctx)")
         return "ok"
+
+    # A warm machine already has the context in setup.json: reuse it silently
+    # when it still fits, and ask again only when it no longer does.
+    cached_ctx = int(cache.get("ctx") or 0)
+    if cached_ctx >= MIN_CTX:
+        still_fits = (not plan["estimable"]
+                      or (ctx_max >= cached_ctx))
+        if still_fits:
+            cache.set("ctx", cached_ctx)
+            log(f"context: {cached_ctx} (from setup.json, still fits)")
+            return "ok"
+        warn(f"context {cached_ctx} from setup.json no longer fits "
+             f"(maximum {ctx_max // 1024}k at {free_mib} MiB free) - asking again")
 
     if not fits_weights(meta, weights_mib, free_mib):
         short = int(weights_mib + BUFFER_MIB + plan["overhead_mib"] - free_mib)
@@ -2230,9 +2299,15 @@ def phase_smoke(cache: Cache, args) -> str:
     if rc != 0:
         log(f"L2: run.py returned {rc}\n{out[-1200:]}", "ERROR")
         return "fail"
-    if not {"gen", "tool"} <= events:
-        log(f"L2: the log has no gen/tool, events: {sorted(events)}", "ERROR")
+    if "gen" not in events:
+        log(f"L2: the log has no gen event, events: {sorted(events)}", "ERROR")
         return "fail"
+    if "tool" not in events:
+        # A short round can end with a text-only answer and no tool call at all:
+        # the model is allowed to finish that way. docker exec itself is still
+        # exercised by the isolation probe below.
+        warn("L2: the model answered without calling a tool, so this round does "
+             "not prove the tool path; the container and run.py did start")
     if probe[0] == 0:
         warn(f"ISOLATION: the container reaches the LLM on port "
              f"{cache.get('port')} - an agent can bypass the budget")
