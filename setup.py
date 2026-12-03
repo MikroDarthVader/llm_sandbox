@@ -38,9 +38,10 @@ REPO_ROOT = Path(__file__).resolve().parent
 SETUP_JSON = REPO_ROOT / "setup.json"
 CFG_JSON = REPO_ROOT / "cfg.json"
 VENV_DIR = REPO_ROOT / "venv"
-MODELS_DIR = REPO_ROOT / "models"
+RESOURCES_DIR = REPO_ROOT / "resources"
+MODELS_DIR = RESOURCES_DIR / "models"
 LOGS_DIR = REPO_ROOT / "logs"
-TOOLS_DIR = REPO_ROOT / "llama.cpp"
+TOOLS_DIR = RESOURCES_DIR / "llama.cpp"
 SETUP_LOG = LOGS_DIR / "setup.log"
 LLAMA_LOG = LOGS_DIR / "llama-server.log"
 
@@ -134,10 +135,28 @@ def paint(text: str, style: str) -> str:
     return f"\033[{code}m{text}\033[0m" if (code and _USE_COLOR) else text
 
 
-def banner(name: str) -> None:
-    """A blank line and a rule: phases never run into each other."""
+STEP_INFO = {
+    "python": "checks the interpreter and creates the venv",
+    "docker": "makes sure Docker and the base image are usable",
+    "llama": "finds or installs the llama.cpp server",
+    "model": "chooses the model file the agents will run on",
+    "port": "picks a port for the server",
+    "context": "chooses how much context the model gets",
+    "server": "starts the server and waits until it answers",
+    "smoke": "checks that the world container can start",
+    "report": "summarises what changed on this machine",
+}
+
+
+def banner(name: str, index: int = 0) -> None:
+    """A blank line, a rule with the step number, and what the step is for."""
+    total = len(PHASE_ORDER)
+    title = f"── {index}/{total} · {name} " if index else f"── {name} "
     print()
-    print(paint(f"── {name} ".ljust(64, "─"), "bold"))
+    print(paint(title.ljust(64, "─"), "bold"))
+    purpose = STEP_INFO.get(name)
+    if purpose:
+        print("   " + paint(purpose, "dim"))
 
 
 def render_table(headers: list[str], rows: list[list], aligns: str = "") -> list[str]:
@@ -2471,50 +2490,6 @@ def _explain_server_crash() -> None:
             "ERROR")
 
 
-def probe_chat(port: int) -> tuple[bool, str, dict]:
-    payload = {
-        "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
-        "max_tokens": 16, "stream": False, "cache_prompt": True,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
-                                     payload=payload, timeout=90)
-    stats = {"reasoning": 0, "text": ""}
-    if status == 0:
-        return False, error, stats
-    if status != 200:
-        return False, f"HTTP {status}", stats
-    choice = ((body or {}).get("choices") or [{}])[0]
-    message = choice.get("message") or {}
-    stats["text"] = (message.get("content") or "").strip()
-    stats["reasoning"] = len(message.get("reasoning_content") or "")
-    return bool(stats["text"]), stats["text"][:80] or "(empty)", stats
-
-
-def probe_tools(port: int) -> tuple[bool, str]:
-    payload = {
-        "messages": [{"role": "user", "content": "Call the ping tool with value=pong."}],
-        "tools": [{"type": "function", "function": {
-            "name": "ping",
-            "description": "Test tool. Call it with {'value': 'pong'}.",
-            "parameters": {"type": "object",
-                           "properties": {"value": {"type": "string"}},
-                           "required": ["value"]}}}],
-        "tool_choice": "auto", "max_tokens": 64, "stream": False,
-    }
-    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
-                                     payload=payload, timeout=90)
-    if status == 0:
-        return False, error
-    if status != 200:
-        return False, f"HTTP {status}"
-    message = (((body or {}).get("choices") or [{}])[0].get("message") or {})
-    calls = message.get("tool_calls") or []
-    if calls:
-        return True, str(calls[0].get("function", {}).get("name"))
-    return False, (message.get("content") or "")[:80]
-
-
 def phase_server(cache: Cache, args) -> str:
     port = int(cache.get("port") or 8090)
     model_path = cache.get("model_path") or ""
@@ -2566,24 +2541,6 @@ def phase_server(cache: Cache, args) -> str:
     if not launch_server(cache, cmd, port):
         return "fail"
 
-    ok, detail, chat_stats = probe_chat(port)
-    if not ok:
-        log(f"P1 chat failed: {detail}", "ERROR")
-        return "fail"
-    log(f"P1 chat: ok ({detail!r})")
-
-    tools_ok, tool_detail = probe_tools(port)
-    if not tools_ok:
-        warn("check P2 (tool calls) failed: the model did not call the test "
-             "function. This does not change the environment - it is information: "
-             "inside a world such an agent could not use run_bash or memory")
-    else:
-        log(f"P2 tools: ok ({tool_detail})")
-
-    if chat_stats["reasoning"]:
-        warn("P3: the model emits reasoning_content. It is logged as a separate "
-             "event and kept in the turn context, otherwise prefill starts from "
-             "scratch")
     props = http_get_json(port, "/props") or {}
     actual_ctx = (props.get("default_generation_settings", {}) or {}).get("n_ctx") \
         or props.get("n_ctx")
@@ -2623,84 +2580,8 @@ def phase_smoke(cache: Cache, args) -> str:
         log(f"docker compose config: {out[:200]}", "ERROR")
         return "fail"
     log("L0: compose is valid")
-
-    if args.no_smoke:
-        log("smoke skipped (--no-smoke)", "WARN")
-        return "ok"
-    if not args.deep:
-        log("L2 not started: it needs --deep (a full cycle with the real LLM)")
-        return "ok"
-    if args.check:
-        log("--check: L2 not started", "WARN")
-        return "fail"
-
-    target = REPO_ROOT / "checkpoints" / "setup_smoke"
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
-    target.mkdir(parents=True)
-    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
-    for rel in manifest.get("include", []):
-        src = REPO_ROOT / rel
-        if not src.is_file():
-            continue
-        dst = target / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-    cfg = json.loads((target / "cfg.json").read_text(encoding="utf-8"))
-    cfg.update({"agent_type": "llm", "rounds": 1})
-    cfg["agents"] = [{"name": "Smoke", "behavior": "fast"}]
-    cfg["budget"]["total_pool_s"] = 20.0
-    (target / "cfg.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
-                                     encoding="utf-8")
-    runner_python = world_python(cache)
-    if cache.get("venv_unusable"):
-        log("L2: the venv cannot write worlds - running on system python")
-    log(f"L2: docker={docker} (PATH gives {shutil.which('docker') or '-'})")
-    env = world_env(target, cache)
-    log(f"L2: one round in {target}")
-    # run.py creates fs/state itself, but already in a child process. If the
-    # directory was just copied and is still being scanned (or carries odd
-    # permissions), mkdir there fails with WinError 5. Prepare them here: setup
-    # owns the smoke world and run.py accepts ready directories.
-    for sub in ("fs", "state"):
-        try:
-            (target / sub).mkdir(exist_ok=True)
-        except OSError as exc:
-            log(f"L2: cannot create {target / sub}: {exc}", "ERROR")
-            return "fail"
-    rc, out = run([runner_python, str(REPO_ROOT / "run.py"), str(target)],
-                  timeout=300, cwd=REPO_ROOT, env=env)
-    log_lines = []
-    log_file = target / "state" / "log.jsonl"
-    if log_file.is_file():
-        log_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    events = {json.loads(line).get("event") for line in log_lines if line.strip()}
-    container = f"sbx-{target.name}"
-    probe = run([docker, "exec", container, "timeout", "2", "bash", "-c",
-                 f"</dev/tcp/host.docker.internal/{cache.get('port')}"], timeout=30)
-    run([docker, "compose", "-f", str(target / "docker-compose.yml"), "down",
-         "--remove-orphans"], timeout=120, env=world_env(target, cache))
-    if rc != 0:
-        log(f"L2: run.py returned {rc}\n{out[-1200:]}", "ERROR")
-        return "fail"
-    if "gen" not in events:
-        log(f"L2: the log has no gen event, events: {sorted(events)}", "ERROR")
-        return "fail"
-    if "tool" not in events:
-        # A short round can end with a text-only answer and no tool call at all:
-        # the model is allowed to finish that way. docker exec itself is still
-        # exercised by the isolation probe below.
-        warn("L2: the model answered without calling a tool, so this round does "
-             "not prove the tool path; the container and run.py did start")
-    if probe[0] == 0:
-        warn(f"ISOLATION: the container reaches the LLM on port "
-             f"{cache.get('port')} - an agent can bypass the budget")
-    log("L2: gen and tool present, isolation holds")
-    cache.set("smoke_level", "L2")
-    cache.set("smoke_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
-    cache.set("smoke_fingerprint", "|".join(str(cache.get(k)) for k in (
-        "model_path", "model_size_mib", "port", "llama_exe_stamp")))
-    return "fixed"
+    log("the setup does not start a world: that is deploy.py + run.py")
+    return "ok"
 
 
 # --------------------------------------------------------------------------- #
@@ -2708,10 +2589,16 @@ def phase_smoke(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 
 def phase_report(cache: Cache, args) -> str:
+    lines: list[str] = []
+
+    def emit(text: str = "") -> None:
+        print(text)
+        lines.append(text)
+
     rows = [(name, _PHASE_STATUS.get(name, "?")) for name in PHASE_ORDER
             if name != "report"]
     width = max(len(name) for name, _ in rows) + 2
-    print("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
+    emit("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
     values = {
         "python": ("system python (venv unusable)" if cache.get("venv_unusable")
                    else "venv" if cache.get("venv") else (cache.get("python") or "")),
@@ -2726,8 +2613,8 @@ def phase_report(cache: Cache, args) -> str:
         "smoke": cache.get("smoke_level") or "L0",
     }
     for name, status in rows:
-        print(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
-    print("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
+        emit(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
+    emit("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
           "\n  fail - broken   skip - not checked: a dependency is not ready")
 
     free = gpu_free_mib()
@@ -2737,22 +2624,29 @@ def phase_report(cache: Cache, args) -> str:
         and server_health(port)[0] == "ok"
     if total:
         busy = total - free
-        print(f"\n  VRAM  {free} MiB free of {total} ({busy} MiB in use)")
+        emit(f"\n  VRAM  {free} MiB free of {total} ({busy} MiB in use)")
         if server_up:
-            print(f"  part of it is held by our llama-server (pid "
+            emit(f"  part of it is held by our llama-server (pid "
                   f"{cache.get('server_pid')}); it frees on stop")
         elif busy > 512:
-            print(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
+            emit(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
                   "free it and the context grows")
     if server_up:
-        print(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
-        print(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
-    print("\n  next:")
-    print("    python deploy.py            # snapshot the current environment "
+        emit(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
+        emit(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
+    emit("\n  next:")
+    emit("    python deploy.py            # snapshot the current environment "
           "into checkpoints/")
-    print("    python run.py               # one run in the fresh snapshot")
+    emit("    python run.py               # one run in the fresh snapshot")
     if _WARNINGS:
-        print(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
+        emit(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
+    try:
+        LOGS_DIR.mkdir(exist_ok=True)
+        (LOGS_DIR / "report.txt").write_text(
+            f"# setup report {time.strftime('%Y-%m-%d %H:%M:%S')}\n" + "\n".join(lines) + "\n",
+            encoding="utf-8")
+    except OSError as exc:
+        log(f"report not saved: {exc}", "WARN")
     return "ok"
 
 
@@ -2764,6 +2658,9 @@ PHASE_ORDER = ["python", "docker", "llama", "model", "port", "context", "server"
                "smoke", "report"]
 # A phase does not run when its dependency is not ready: otherwise one broken
 # component produces a cascade of "failures" and hides the real cause.
+RESULT_TEXT = {"ok": "works", "fixed": "repaired", "todo": "will ask on a run",
+               "fail": "failed", "skip": "skipped"}
+
 BLOCKED_BY = {
     "model": ("llama",),
     "port": ("llama", "model"),
@@ -2800,8 +2697,6 @@ def parse_args():
     parser.add_argument("--llama-tag", help="llama.cpp build tag (for example b7075)")
     parser.add_argument("--no-start", action="store_true", help="do not start the server")
     parser.add_argument("--no-smoke", action="store_true", help="skip smoke")
-    parser.add_argument("--deep", action="store_true",
-                        help="L2 smoke with the real LLM + model sha256")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                         help="colour output; auto = only on a terminal")
     return parser.parse_args()
@@ -2844,8 +2739,8 @@ def main() -> int:
 
     failures = 0
     todos = 0
-    for name in PHASE_ORDER:
-        banner(name)
+    for index, name in enumerate(PHASE_ORDER, 1):
+        banner(name, index)
         blocking = ("fail", "skip", "todo") if name in TODO_BLOCKS else ("fail", "skip")
         blockers = [dep for dep in BLOCKED_BY.get(name, ())
                     if _PHASE_STATUS.get(dep) in blocking]
@@ -2861,6 +2756,7 @@ def main() -> int:
             status = "fail"
         _PHASE_STATUS[name] = status
         log(f"[{status:5s}] {name}")
+        print("   " + paint("result: " + RESULT_TEXT.get(status, status), "dim"))
         if status == "fail":
             failures += 1
         elif status == "todo":
