@@ -74,8 +74,7 @@ def fake_run(cmd, timeout=30, **kwargs):
 
 def make_args(**overrides):
     base = dict(check=False, reset=False, model=None, port=None, ctx=None,
-                device=None, llama=None, llama_tag=None, no_start=False,
-                no_smoke=False, deep=False)
+                device=None, llama=None, llama_tag=None, no_start=False)
     base.update(overrides)
     return mock.Mock(**base)
 

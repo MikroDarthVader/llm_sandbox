@@ -2688,7 +2688,6 @@ def parse_args():
     parser.add_argument("--llama", help="path to llama-server.exe or a folder")
     parser.add_argument("--llama-tag", help="llama.cpp build tag (for example b7075)")
     parser.add_argument("--no-start", action="store_true", help="do not start the server")
-    parser.add_argument("--no-smoke", action="store_true", help="skip smoke")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
                         help="colour output; auto = only on a terminal")
     return parser.parse_args()

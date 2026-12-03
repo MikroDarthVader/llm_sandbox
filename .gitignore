@@ -11,8 +11,6 @@ setup.json.tmp
 
 # downloaded/installed resources (portable llama.cpp, models, venv)
 resources/
-llama.cpp/
-models/
 venv/
 logs/
 
