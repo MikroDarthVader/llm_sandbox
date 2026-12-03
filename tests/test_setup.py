@@ -5,6 +5,7 @@ import socket
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 SETUP = Path(__file__).resolve().parent.parent / "setup.py"
 spec = importlib.util.spec_from_file_location("setup_mod", SETUP)
@@ -145,6 +146,37 @@ check("path: slash normalisation",
       setup._norm_path(r"C:\Mod els\a.gguf") == setup._norm_path("c:/mod els/a.gguf"))
 check("ram: detected", setup.ram_total_mib() > 0, setup.ram_total_mib())
 check("gpu: free VRAM", setup.gpu_free_mib() > 0, setup.gpu_free_mib())
+
+# --- release selection ----------------------------------------------------
+NIGHTLY = {"tag_name": "v1.1.0", "assets": [{"name": "nightly-tag.txt"}]}
+GOOD = {"tag_name": "b12939", "assets": [
+    {"name": "llama-b12939-bin-win-cuda-12.4-x64.zip"},
+    {"name": "llama-b12939-bin-win-cuda-13.5-x64.zip"},
+    {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip"},
+]}
+
+
+def fake_json(url, timeout=20):
+    if url == setup.GH_API:
+        return NIGHTLY
+    if "per_page" in url:
+        return [GOOD, NIGHTLY]
+    return None
+
+
+with mock.patch.object(setup, "http_json", side_effect=fake_json):
+    release = setup.llama_release()
+check("release: nightly 'latest' is skipped for a build with binaries",
+      bool(release) and release.get("tag_name") == "b12939",
+      release and release.get("tag_name"))
+
+main_name, cudart_name, cuda = setup.pick_llama_assets(GOOD, "b12939", "12.6")
+check("release: driver 12.6 picks cu12.4, not cu13.5", cuda == "12.4", cuda)
+check("release: cudart matches the main build",
+      cudart_name == "cudart-llama-bin-win-cuda-12.4-x64.zip", cudart_name)
+templated = setup.pick_llama_assets(None, "b7075", "12.6")[0]
+check("release: template respects the driver (cu12.4, not cu12.6)",
+      "cuda-12.4" in templated, templated)
 
 print()
 if failures:

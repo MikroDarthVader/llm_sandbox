@@ -54,6 +54,7 @@ LLAMA_HOST = "127.0.0.1"
 PORT_CANDIDATES = (8090, 8080, 8091, 8181, 18090)
 
 GH_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+GH_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
 # Mirrors proxy both api.github.com and releases/download. v4 answered 200 for
 # both in the measurements.
 GH_MIRRORS = (
@@ -1245,10 +1246,35 @@ def find_llama(cache: Cache) -> tuple[list[str] | None, str]:
     return None, "not found"
 
 
+_WIN_CUDA_ASSET = re.compile(r"^llama-.+-bin-win-cu(?:da-)?\d+(?:\.\d+)?-x64\.zip$")
+
+
+def _has_win_cuda(release: dict) -> bool:
+    """Does this release ship a Windows CUDA build at all?"""
+    return any(_WIN_CUDA_ASSET.match(a.get("name", ""))
+               for a in (release.get("assets") or []))
+
+
 def llama_release() -> dict | None:
-    """Latest release from api.github.com (directly or through a mirror)."""
-    data = http_json(GH_API)
-    return data if isinstance(data, dict) and data.get("assets") is not None else None
+    """The newest release that actually contains Windows CUDA binaries.
+
+    `releases/latest` is not that release: llama.cpp publishes a nightly tag
+    there (v1.1.0 in December 2026) whose only asset is nightly-tag.txt.
+    Binaries live under bNNNNN tags, so the list has to be walked.
+    """
+    latest = http_json(GH_API)
+    if isinstance(latest, dict) and _has_win_cuda(latest):
+        return latest
+    if isinstance(latest, dict):
+        log(f"the latest release ({latest.get('tag_name')}) has no Windows CUDA "
+            "binaries - looking through the release list", "WARN")
+    releases = http_json(GH_RELEASES)
+    if isinstance(releases, list):
+        for release in releases:
+            if isinstance(release, dict) and _has_win_cuda(release):
+                log(f"using release {release.get('tag_name')}", "WARN")
+                return release
+    return None
 
 
 def pick_llama_assets(release: dict | None, tag: str,
@@ -1292,7 +1318,12 @@ def pick_llama_assets(release: dict | None, tag: str,
 
     main = best(main_re)
     if main is None:
-        cuda = max_cuda or LLAMA_CUDA_PREF[0]
+        # The template is only used when the API is unreachable at all. Pick the
+        # CUDA version from the preferred list, not the driver's: asset names
+        # exist only for the versions llama.cpp actually publishes (12.4, 13.5).
+        cuda = next((c for c in LLAMA_CUDA_PREF
+                     if not max_cuda or _ver(c) <= _ver(max_cuda)),
+                    LLAMA_CUDA_PREF[0])
         return (f"llama-{tag}-bin-win-cuda-{cuda}-x64.zip",
                 f"cudart-llama-bin-win-cuda-{cuda}-x64.zip", cuda)
     cuda, main_name = main
@@ -1369,6 +1400,10 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
 
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     if not fetch_zip(main_name):
+        log("if every mirror answered 403/404, this tag has no such asset: pass "
+            "--llama-tag <bXXXXX>, or install llama.cpp yourself and pass --llama "
+            "<path>, or use the release page "
+            "github.com/ggml-org/llama.cpp/releases", "ERROR")
         return None, "download failed"
     if cudart_name and not fetch_zip(cudart_name):
         warn(f"cudart ({cudart_name}) did not download - llama-server may miss "
@@ -2167,8 +2202,9 @@ def phase_server(cache: Cache, args) -> str:
         state = server_health(port)[0]
 
     if args.no_start:
-        log(f"server state: {state} (--no-start)", "WARN")
-        return "fail" if state != "ok" else "ok"
+        # Asked for on purpose: a server that is not running is not a failure.
+        log(f"server state: {state} (--no-start, nothing was started)", "WARN")
+        return "ok"
 
     if state in ("foreign", "refused") and args.check:
         log(f"the server is not ready (state: {state})", "WARN")
@@ -2382,10 +2418,16 @@ PHASE_ORDER = ["python", "docker", "llama", "model", "port", "context", "server"
 # A phase does not run when its dependency is not ready: otherwise one broken
 # component produces a cascade of "failures" and hides the real cause.
 BLOCKED_BY = {
+    "model": ("llama",),
+    "port": ("llama", "model"),
     "context": ("model",),
     "server": ("llama", "model", "port", "context"),
     "smoke": ("docker",),
 }
+# A dependency that is merely pending ("todo") blocks the phases that have
+# nothing to compute without it; model and port only wait for a real failure,
+# so --check on a clean machine still reports them instead of hiding them.
+TODO_BLOCKS = {"context", "server", "smoke"}
 PHASES = {
     "python": phase_python,
     "docker": phase_docker,
@@ -2453,8 +2495,9 @@ def main() -> int:
     failures = 0
     todos = 0
     for name in PHASE_ORDER:
+        blocking = ("fail", "skip", "todo") if name in TODO_BLOCKS else ("fail", "skip")
         blockers = [dep for dep in BLOCKED_BY.get(name, ())
-                    if _PHASE_STATUS.get(dep) in ("fail", "skip", "todo")]
+                    if _PHASE_STATUS.get(dep) in blocking]
         if blockers:
             log(f"=== phase: {name} ===")
             warn(f"{name} skipped: {', '.join(blockers)} must run first")

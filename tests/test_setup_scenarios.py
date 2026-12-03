@@ -275,6 +275,38 @@ check("check: server and smoke skipped", statuses.get("server") == "skip"
 check("check: setup.json was not written",
       not (check_case / "setup.json").exists())
 
+# --------------------------------------------------------------------------- #
+# Scenario 4: the llama.cpp download fails - nothing downstream may run or ask
+# --------------------------------------------------------------------------- #
+
+fail_case = case_dir("llama_fail")
+redirect(fail_case)
+exe, model = make_binaries(fail_case)
+patches = common_patches(
+    exe, model,
+    ask_side_effect=AssertionError("nothing may be asked once llama.cpp failed"),
+    server_state=("refused", None),
+)
+patches += [
+    ("find_llama", mock.patch.object(setup, "find_llama",
+                                     return_value=(None, "not found"))),
+    ("install_llama", mock.patch.object(setup, "install_llama",
+                                        return_value=(None, "download failed"))),
+    ("local_models", mock.patch.object(setup, "local_models", return_value=[])),
+    ("download_hf", mock.patch.object(setup, "download_hf",
+                                      side_effect=AssertionError("no downloads"))),
+]
+code, mocks = run_with(patches, make_args(reset=True))
+statuses = dict(setup._PHASE_STATUS)
+
+check("llama fails: exit code 1", code == 1, code)
+check("llama fails: llama is 'fail'", statuses.get("llama") == "fail", statuses)
+check("llama fails: model, port, context, server are skipped",
+      all(statuses.get(name) == "skip"
+          for name in ("model", "port", "context", "server")), statuses)
+check("llama fails: no model download was attempted",
+      mocks["download_hf"].mock_calls == [])
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} -> {failures}")
