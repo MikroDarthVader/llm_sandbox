@@ -105,27 +105,95 @@ def warn(msg: str) -> None:
     log(msg, "WARN")
 
 
-def ask(prompt: str, default: str | None = None) -> str:
-    """Empty input takes the default; without one the answer is required."""
-    shown = f" [{default}]" if default is not None else ""
+# --------------------------------------------------------------------------- #
+# Output: colours, phase banners, tables, questions
+# --------------------------------------------------------------------------- #
+
+_STYLE = {"bold": "1", "dim": "2", "cyan": "36", "green": "32", "yellow": "33",
+          "red": "31"}
+_USE_COLOR = False
+
+
+def setup_colors(mode: str = "auto") -> None:
+    """auto: only on a terminal; always/never override it."""
+    global _USE_COLOR
+    if mode == "never" or os.environ.get("NO_COLOR"):
+        _USE_COLOR = False
+    elif mode == "always":
+        _USE_COLOR = True
+    else:
+        try:
+            _USE_COLOR = bool(sys.stdout.isatty())
+        except Exception:                           # noqa: BLE001
+            _USE_COLOR = False
+
+
+def paint(text: str, style: str) -> str:
+    code = _STYLE.get(style)
+    return f"\033[{code}m{text}\033[0m" if (code and _USE_COLOR) else text
+
+
+def banner(name: str) -> None:
+    """A blank line and a rule: phases never run into each other."""
+    print()
+    print(paint(f"── {name} ".ljust(64, "─"), "bold"))
+
+
+def render_table(headers: list[str], rows: list[list], aligns: str = "") -> list[str]:
+    """Aligned table. Columns never shift between rows: widths are global."""
+    cells = [[str(cell) for cell in row] for row in rows]
+    widths = [len(head) for head in headers]
+    for row in cells:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    aligns = (aligns + "<" * len(headers))[:len(headers)]
+
+    def line(row: list[str]) -> str:
+        return "  ".join(f"{cell:{align}{width}}"
+                         for cell, align, width in zip(row, aligns, widths)).rstrip()
+
+    out = [paint(line(headers), "bold"), paint(line(["-" * w for w in widths]), "dim")]
+    out.extend(line(row) for row in cells)
+    return out
+
+
+def show_table(headers: list[str], rows: list[list], aligns: str = "") -> None:
+    for text in render_table(headers, rows, aligns):
+        print("  " + text)
+
+
+def ask(prompt: str, default: str | None = None, *, hint: str = "") -> str:
+    """One contract for every question: title, what the variants mean, what Enter does."""
+    print()
+    print(paint(f"? {prompt}", "cyan"))
+    for row in hint.splitlines():
+        print("  " + paint(row, "dim"))
+    print("  " + paint(f"Enter - {default}" if default is not None
+                       else "Enter - nothing, an answer is required", "dim"))
     for _ in range(_ASK_TRIES):
         try:
-            answer = input(f"{prompt}{shown}: ").strip()
+            answer = input(paint("> ", "cyan")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(130)
         if answer:
+            print()
             return answer
         if default is not None:
+            print(f"  {paint(default, 'green')}\n")
             return default
+        print()
         log("an answer is required - the script does not choose for you", "WARN")
     log("three empty answers in a row - phase aborted", "ERROR")
     return ""
 
 
-def ask_choice(prompt: str, default: str, choices: tuple[str, ...]) -> str:
+def ask_choice(prompt: str, default: str, choices: tuple[str, ...], *,
+               hint: str = "") -> str:
+    variants = " / ".join(choices)
+    full_hint = f"{variants}" + (f"\n{hint}" if hint else "")
     for _ in range(_ASK_TRIES):
-        answer = ask(prompt, default).strip().lower()
+        answer = ask(prompt, default, hint=full_hint).strip().lower()
         if answer in choices:
             return answer
         log(f"expected one of {choices}", "WARN")
@@ -733,6 +801,60 @@ def gpu_name() -> str:
     return out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
 
 
+def vram_processes() -> list[tuple[str, int | None]]:
+    """Processes holding VRAM: (name, MiB), merged by name, biggest first.
+
+    WDDM often hides the size ([N/A]); that is shown as "?" instead of dropping
+    the row, because the name is still useful.
+    """
+    if not which_exe("nvidia-smi"):
+        return []
+    rc, out = run(["nvidia-smi", "--query-compute-apps=process_name,used_memory",
+                   "--format=csv,noheader"], timeout=15)
+    if rc != 0 or not out.strip():
+        return []
+    merged: dict[str, int | None] = {}
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if not parts or not parts[0]:
+            continue
+        name = Path(parts[0]).name if parts[0] != "[N/A]" else "?"
+        used = None
+        digits = re.sub(r"[^0-9]", "", parts[1]) if len(parts) > 1 else ""
+        if digits:
+            used = int(digits)
+        if name in merged and used and merged[name]:
+            merged[name] += used
+        else:
+            merged[name] = merged.get(name) or used
+    return sorted(merged.items(), key=lambda item: -(item[1] or 0))
+
+
+def show_vram() -> None:
+    """How much VRAM is free and who holds the rest."""
+    free, total = gpu_free_mib(), gpu_total_mib()
+    if not total:
+        return
+    busy = total - free
+    print()
+    print("  " + paint(f"VRAM  {free} MiB free of {total} ({busy} MiB in use)", "bold"))
+    if busy <= 512:
+        return
+    processes = vram_processes()
+    if not processes:
+        print("  " + paint("no process list available (WDDM hides it); close "
+                           "browsers, launchers and games", "dim"))
+        return
+    sized = [(name, used) for name, used in processes if used]
+    if sized:
+        show_table(["process", "memory"],
+                   [[name, f"{used} MiB"] for name, used in sized[:8]], "<>")
+        return
+    # WDDM often hides per-process memory: names alone still tell the story.
+    names = ", ".join(name for name, _ in processes[:8])
+    print("  " + paint(f"held by: {names}", "dim"))
+
+
 def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
     """(bytes per token, constant MiB overhead, whether the math is exact).
 
@@ -1125,8 +1247,10 @@ def docker_exe(cache: Cache) -> str:
 
 def install_docker_desktop() -> str | None:
     """Install Docker Desktop via winget. Windows asks for UAC - cannot be bypassed."""
-    answer = ask_choice("Docker Desktop not found. Install it via winget? (y/n)", "y",
-                        ("y", "n"))
+    answer = ask_choice(
+        "Install Docker Desktop?", "y", ("y", "n"),
+        hint="y - winget install Docker.DockerDesktop (~500 MiB, Windows asks for UAC)\n"
+             "n - stop and install it yourself from docker.com")
     if answer != "y":
         return None
     if not winget_install("Docker.DockerDesktop", timeout=1800):
@@ -1164,7 +1288,8 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         typical = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
         desktop = str(typical) if typical.is_file() else ""
         if not desktop:
-            desktop = ask("Path to Docker Desktop.exe", "") or ""
+            desktop = ask("Path to Docker Desktop.exe",
+                  hint="a full path, for example C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe") or ""
             path = normalize_path(desktop)
             desktop = str(path) if path else ""
         if not desktop:
@@ -1233,8 +1358,10 @@ def phase_docker(cache: Cache, args) -> str:
             return "fail"
         consent = cache.get("docker_autostart_ok")
         if consent is None:
-            answer = ask_choice("Docker Desktop is not running. Start it? (y/n)", "y",
-                                ("y", "n"))
+            answer = ask_choice(
+                "Start Docker Desktop?", "y", ("y", "n"),
+                hint="y - start it detached and wait up to 300 s for the daemon\n"
+                     "n - stop and start it yourself")
             if answer != "y":
                 log("start Docker Desktop and rerun setup", "ERROR")
                 return "fail"
@@ -1256,7 +1383,10 @@ def phase_docker(cache: Cache, args) -> str:
         if args.check:
             log(f"the {IMAGE} image is missing (a normal run would pull it)", "WARN")
             return "fail"
-        answer = ask_choice(f"Pull the {IMAGE} image (~30 MB)? (y/n)", "y", ("y", "n"))
+        answer = ask_choice(
+            f"Pull the {IMAGE} image?", "y", ("y", "n"),
+            hint="y - about 30 MiB, one time\n"
+                 "n - skip; the first run of a world will fail without it")
         if answer != "y":
             return "fail"
         log(f"pulling {IMAGE}")
@@ -1521,8 +1651,11 @@ def phase_llama(cache: Cache, args) -> str:
                 "Install the NVIDIA driver first: the CUDA build cannot run "
                 "without it, and only NVIDIA is supported", "ERROR")
             return "fail"
-        answer = ask_choice("llama.cpp not found. Install the CUDA build from "
-                            "GitHub? (y/n)", "y", ("y", "n"))
+        answer = ask_choice(
+            "Install the llama.cpp CUDA build?", "y", ("y", "n"),
+            hint="y - download from GitHub releases: the binary plus the CUDA runtime\n"
+                 f"    (~730 MiB total, one time, into {TOOLS_DIR.name}/)\n"
+                 "n - stop and install llama.cpp yourself, then rerun with --llama <path>")
         if answer != "y":
             log("llama.cpp is not installed. Download a CUDA build from "
                 "github.com/ggml-org/llama.cpp/releases and rerun setup", "ERROR")
@@ -1693,13 +1826,21 @@ def phase_model(cache: Cache, args) -> str:
 
     candidates = local_models()
     if candidates:
-        print("\n    Found locally (the choice is still yours):")
+        show_vram()
+        rows = []
         for i, cand in enumerate(candidates, 1):
             meta = cand["meta"]
-            print(f"    [{i}] {cand['label']}  |  {cand['source']}  |  "
-                  f"{cand['size_mib']} MiB  |  {meta.get('arch') or '?'}  |  "
-                  f"{_fit_verdict(cand['size_mib'], meta)}")
-            print(f"         {cand['path']}")
+            rows.append([i, cand["label"], cand["source"],
+                         f"{cand['size_mib']} MiB", meta.get("arch") or "?",
+                         _fit_verdict(cand["size_mib"], meta),
+                         _idle_verdict(cand["size_mib"], meta)])
+        print()
+        show_table(["#", "model", "source", "size", "arch", "now", "if idle"],
+                   rows, "><<>>><")
+        print()
+        print("  " + paint("paths", "bold"))
+        show_table(["#", "file"], [[i, cand["path"]]
+                                   for i, cand in enumerate(candidates, 1)])
 
     if args.check:
         log("no model in setup.json (a normal run would ask)", "WARN")
@@ -1708,8 +1849,10 @@ def phase_model(cache: Cache, args) -> str:
     # No default: the script does not choose a model for you. --model is
     # already the human's decision, passed as a flag.
     raw = _MODEL_REQUEST or ask(
-        "Model: a number from the list, a path to .gguf, or a name to search on HF "
-        "(Enter picks nothing)")
+        "Model to run",
+        hint="number - a model from the table above (no download)\n"
+             "path   - your own .gguf file\n"
+             "name   - search on HuggingFace; sharded files are skipped")
 
     if not raw.strip():
         log("no model selected - provide a number, a path or a name, otherwise "
@@ -1764,7 +1907,8 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
                 if meta.get("arch") else "header not read")
         print(f"    [{i}] {quant['file']}  |  {quant['size_mib']} MiB  |  "
               f"{arch}  |  {verdict}")
-    pick = ask("Quant: a number from the list (Enter picks nothing)")
+    pick = ask("Quant", hint="number - a quant from the table above\n"
+                             "the header was read only for the three smallest")
     index = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(shown) else 0
     quant = shown[index]
     if not quant.get("meta"):
@@ -1772,8 +1916,10 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
         quant["meta"] = meta
         print(f"    {quant['file']}: {quant['size_mib']} MiB, "
               f"{_fit_verdict(quant['size_mib'], meta)}")
-    answer = ask_choice(f"Download {quant['file']} ({quant['size_mib']} MiB)? (y/n)",
-                        "n", ("y", "n"))
+    answer = ask_choice(
+        f"Download {quant['file']}?", "n", ("y", "n"),
+        hint=f"y - {quant['size_mib']} MiB, resumable, sha256 verified\n"
+             "n - skip")
     if answer != "y":
         return "fail"
     target = download_hf(repo, quant, cache)
@@ -1787,26 +1933,31 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
 
 
 def _fit_verdict(size_mib: int, meta: dict) -> str:
-    """A hint for the human, not a decision: what would happen with this choice."""
+    """Short verdict for a table cell: what happens right now."""
     free = gpu_free_mib()
     if not free:
         return "VRAM unknown"
     if not fits_weights(meta, size_mib, free):
-        plan = plan_context(meta, size_mib, gpu_total_mib() or free)
-        if plan["estimable"] and plan["ctx_max"] >= MIN_CTX:
-            return (f"does not fit now, {plan['ctx_max'] // 1024}k on a free card")
         return "does not fit"
     plan = plan_context(meta, size_mib, free)
     if not plan["estimable"]:
-        return "fits, KV not estimated"
-    busy = gpu_total_mib() - free if gpu_total_mib() else 0
-    if plan["ctx_max"] < MIN_CTX and busy > 512:
-        return f"fits, but VRAM is busy ({busy} MiB) - close something"
+        return "fits, KV n/a"
     if plan["ctx_max"] < MIN_CTX:
         return "does not fit"
-    if plan["ctx_max"] < DEFAULT_CTX:
-        return f"ctx~{plan['ctx_max'] // 1024}k ({busy} MiB busy)"
-    return "fits in 128k"
+    return f"fits, {plan['ctx_max'] // 1024}k"
+
+
+def _idle_verdict(size_mib: int, meta: dict) -> str:
+    """Short verdict for a table cell: context if nothing else used the card."""
+    total = gpu_total_mib()
+    if not total:
+        return "?"
+    plan = plan_context(meta, size_mib, total)
+    if not plan["estimable"]:
+        return "unknown"
+    if plan["ctx_max"] < MIN_CTX:
+        return "does not fit"
+    return f"{plan['ctx_max'] // 1024}k"
 
 
 def _store_model(cache: Cache, record: dict) -> None:
@@ -1874,7 +2025,9 @@ def phase_port(cache: Cache, args) -> str:
         print(f"    (--check: would take port {picked})")
         return "ok"
 
-    answer = ask(f"Port ({port_state(picked)[1]})", str(picked))
+    answer = ask(f"Port for llama-server ({port_state(picked)[1]})", str(picked),
+                 hint="number - your own port, 1024..65535, not reserved by Hyper-V\n"
+                      "Enter - the proposed port above")
     try:
         chosen = int(answer)
     except ValueError:
@@ -1944,7 +2097,7 @@ def phase_context(cache: Cache, args) -> str:
                       or (ctx_max >= cached_ctx))
         if still_fits:
             cache.set("ctx", cached_ctx)
-            log(f"context: {cached_ctx} (from setup.json, still fits)")
+            log(f"context: {cached_ctx} (from setup.json, fits)")
             return "ok"
         warn(f"context {cached_ctx} from setup.json no longer fits "
              f"(maximum {ctx_max // 1024}k at {free_mib} MiB free) - asking again")
@@ -1988,7 +2141,9 @@ def phase_context(cache: Cache, args) -> str:
         print(f"    (--check: would take context {default})")
         return "ok"
 
-    answer = ask("Context", str(default))
+    answer = ask("Context length in tokens", str(default),
+                 hint="number - must be a multiple of 1024; too large fails at start\n"
+                      "Enter - the maximum that fits the free VRAM right now")
     try:
         chosen = int(answer)
     except ValueError:
@@ -2241,7 +2396,10 @@ def phase_server(cache: Cache, args) -> str:
         log(f"port {port} serves a DIFFERENT model", "WARN")
         if args.no_start or args.check:
             return "fail"
-        answer = ask_choice("Restart it? (y=restart / n=another port)", "y", ("y", "n"))
+        answer = ask_choice(
+            "Restart the server on this port?", "y", ("y", "n"),
+            hint="y - stop our own server process and start it again with the new settings\n"
+                 "n - leave it and stop here (a foreign process is never killed)")
         if answer != "y":
             return "fail"
         pid = cache.get("server_pid")
@@ -2284,7 +2442,10 @@ def phase_server(cache: Cache, args) -> str:
     if not tools_ok:
         warn(f"P2 tools: the model did not call a tool ({tool_detail}) - agents "
              "will be text-only")
-        answer = ask_choice("Continue with a text-only model? (y/n)", "y", ("y", "n"))
+        answer = ask_choice(
+            "Continue with a text-only model?", "y", ("y", "n"),
+            hint="y - agents will not be able to call tools (no bash, no memory)\n"
+                 "n - stop and pick another model")
         if answer != "y":
             return "fail"
     else:
@@ -2423,8 +2584,8 @@ def phase_report(cache: Cache, args) -> str:
     width = max(len(name) for name, _ in rows) + 2
     print("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
     values = {
-        "python": (world_python(cache)
-                   + (" (venv unusable)" if cache.get("venv_unusable") else "")),
+        "python": ("system python (venv unusable)" if cache.get("venv_unusable")
+                   else "venv" if cache.get("venv") else (cache.get("python") or "")),
         "docker": f"{cache.get('compose_version') or '?'}, {cache.get('image') or '?'}",
         "llama": cache.get("llama_version") or cache.get("llama_exe") or "",
         "model": (f"{Path(cache.get('model_path')).name} "
@@ -2447,7 +2608,7 @@ def phase_report(cache: Cache, args) -> str:
         and server_health(port)[0] == "ok"
     if total:
         busy = total - free
-        print(f"\n  VRAM: {free} MiB free of {total} ({busy} MiB in use)")
+        print(f"\n  VRAM  {free} MiB free of {total} ({busy} MiB in use)")
         if server_up:
             print(f"  part of it is held by our llama-server (pid "
                   f"{cache.get('server_pid')}); it frees on stop")
@@ -2512,6 +2673,8 @@ def parse_args():
     parser.add_argument("--no-smoke", action="store_true", help="skip smoke")
     parser.add_argument("--deep", action="store_true",
                         help="L2 smoke with the real LLM + model sha256")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="colour output; auto = only on a terminal")
     return parser.parse_args()
 
 
@@ -2544,6 +2707,7 @@ def apply_overrides(cache: Cache, args) -> None:
 def main() -> int:
     _init_console()
     args = parse_args()
+    setup_colors(getattr(args, "color", "auto"))
     LOGS_DIR.mkdir(exist_ok=True)
     log(f"setup start: repo={REPO_ROOT} {' '.join(sys.argv[1:])}".strip())
     cache = Cache(SETUP_JSON, reset=args.reset)
@@ -2552,16 +2716,15 @@ def main() -> int:
     failures = 0
     todos = 0
     for name in PHASE_ORDER:
+        banner(name)
         blocking = ("fail", "skip", "todo") if name in TODO_BLOCKS else ("fail", "skip")
         blockers = [dep for dep in BLOCKED_BY.get(name, ())
                     if _PHASE_STATUS.get(dep) in blocking]
         if blockers:
-            log(f"=== phase: {name} ===")
             warn(f"{name} skipped: {', '.join(blockers)} must run first")
             _PHASE_STATUS[name] = "skip"
             log("[skip ] " + name)
             continue
-        log(f"=== phase: {name} ===")
         try:
             status = PHASES[name](cache, args)
         except Exception as exc:                    # noqa: BLE001

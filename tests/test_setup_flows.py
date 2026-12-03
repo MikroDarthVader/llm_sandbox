@@ -111,7 +111,7 @@ check("port: first run reuses a live server",
 cache = fresh_cache()
 asked = {}
 with mock.patch.object(setup, "port_state", return_value=(True, "free")), \
-        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None: (
+        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None, **_: (
             asked.update(prompt=prompt, default=default) or "8091")):
     status = setup.phase_port(cache, mock.Mock(port=None, check=False))
 check("port: first run asks with a default",
@@ -139,7 +139,7 @@ asked = {}
 with mock.patch.object(setup, "gguf_meta", return_value={}), \
         mock.patch.object(setup, "gpu_free_mib", return_value=7900), \
         mock.patch.object(setup, "gpu_total_mib", return_value=8188), \
-        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None: (
+        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None, **_: (
             asked.update(default=default) or "16384")):
     status = setup.phase_context(cache, mock.Mock(ctx=None, check=False))
 check("context: first run offers a default and accepts less",

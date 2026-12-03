@@ -113,7 +113,31 @@ python setup.py --deep           # L2-смоук с реальной LLM + sha25
 python setup.py --reset          # игнорировать setup.json (всё спросит заново)
 python setup.py --model <путь|имя>
 python setup.py --port 8090 --ctx 65536
+python setup.py --color always   # ANSI-цвета (auto = только на терминале)
 ```
+
+## 3.1. Как выглядит вопрос
+
+Контракт одинаковый во всех фазах: заголовок, что означают варианты, что делает
+Enter, потом приглашение `>`.
+
+```
+? Model to run
+  number - a model from the table above (no download)
+  path   - your own .gguf file
+  name   - search on HuggingFace; sharded files are skipped
+  Enter - nothing, an answer is required
+>
+```
+
+Если у вопроса есть дефолт, последняя строка подсказки говорит прямо:
+`Enter - 8090`. Если дефолта нет — `Enter - nothing, an answer is required`,
+и три пустых ответа подряд прерывают фазу.
+
+Фазы отделены друг от друга пустой строкой и линейкой `── model ─────`, списки
+моделей выводятся таблицей с выровненными колонками (столбец `if idle` показывает
+контекст при полностью свободной видеокарте), а полные пути — отдельной таблицей
+ниже, чтобы не растягивать основную.
 
 ---
 
