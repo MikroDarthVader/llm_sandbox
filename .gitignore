@@ -1,6 +1,10 @@
 # runtime worlds of the sandbox
 worlds/
 
+# runtime artifacts when the repository root itself runs as a world
+/state/
+/fs/
+
 # python
 __pycache__/
 *.pyc

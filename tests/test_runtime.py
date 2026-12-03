@@ -207,13 +207,12 @@ with mock.patch.object(run_mod, "ROOT", repo):
         except SystemExit:
             crashed = True
         check("run: a non-world directory is refused", crashed)
+    (repo / "cfg.json").write_text("{}", encoding="utf-8")
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "runner.py").write_text("# runner", encoding="utf-8")
     with chdir(repo):
-        try:
-            run_mod.current_world()
-            crashed = False
-        except SystemExit:
-            crashed = True
-        check("run: a bare repo root is refused", crashed)
+        check("run: the repository root is a valid world",
+              run_mod.current_world() == repo.resolve())
     with mock.patch.object(sys, "argv", ["run.py", "alpha"]):
         try:
             run_mod.main()

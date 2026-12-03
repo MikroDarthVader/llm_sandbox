@@ -1,16 +1,16 @@
 """Run the simulation in the current environment (cwd).
 
 Usage:
-    cd <world> && python run.py
+    python run.py            # from a deployed world, or from the repository root
 
-run.py does not choose or accept a world: deploy.py creates an isolated copy,
-you enter it and run it there. No arguments means exactly one thing - the
-directory you are standing in.
+run.py does not choose or accept a world: it runs the directory you are standing
+in. The repository root is a valid world too - its runtime artifacts (state/,
+fs/) are gitignored, so running in place does not pollute the commit.
 
-Machine facts (docker binary, image, llama-server port) come from setup.json at
-the repository root when run.py is executed from the source tree; inside a copied
-world the copied setup.json is used, and /health is checked before anything
-starts, so a stale machine snapshot fails loudly instead of silently.
+Machine facts (docker binary, image, llama-server port) come from setup.json next
+to run.py; inside a copied world that is the copied snapshot, and /health is
+checked before anything starts, so a stale machine snapshot fails loudly instead
+of silently.
 """
 import json
 import os
@@ -30,10 +30,8 @@ def current_world() -> Path:
     cwd = Path.cwd().resolve()
     if not (cwd / "cfg.json").is_file() or not (cwd / "scripts" / "runner.py").is_file():
         sys.exit(f"error: {cwd} is not a world (no cfg.json + scripts/runner.py) - "
-                 "run 'python deploy.py', then 'cd <world> && python run.py'")
-    if cwd == ROOT and (ROOT / "setup.py").is_file():
-        sys.exit("error: this is the source tree, not a deployed world - "
-                 "run 'python deploy.py' first")
+                 "run 'python deploy.py', then 'cd <world> && python run.py', "
+                 "or run it in the repository root")
     return cwd
 
 
