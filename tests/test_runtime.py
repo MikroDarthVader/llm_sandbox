@@ -15,12 +15,15 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT))
 
 import agents            # noqa: E402
 import core              # noqa: E402
+import deploy            # noqa: E402
 import llm               # noqa: E402
 import memory            # noqa: E402
 import round as round_mod  # noqa: E402
+import run as run_mod    # noqa: E402
 import runner            # noqa: E402
 import tools             # noqa: E402
 
@@ -171,6 +174,38 @@ with mock.patch("agents.time.sleep"):
     result = agent.take_turn(core.TurnClock(5.0), 1, EchoLog())
 check("agent: one retry then done",
       flaky.calls == 2 and result.ended_by == "done", (flaky.calls, result.ended_by))
+
+# --- worlds: deploy naming and run resolution ---------------------------
+repo = temp_dir()
+(repo / "worlds" / "world_003").mkdir(parents=True)
+with mock.patch.object(deploy, "ROOT", repo), \
+        mock.patch.object(deploy, "WORLDS", repo / "worlds"):
+    candidate = deploy.next_world()
+    check("deploy: next world name skips used numbers",
+          candidate.name == "world_004", candidate.name)
+    check("deploy: launch hint uses the world name",
+          deploy.launch_hint(repo / "worlds" / "my_world") == "my_world")
+    external = temp_dir() / "elsewhere"
+    check("deploy: external target keeps the path",
+          deploy.launch_hint(external) == str(external), deploy.launch_hint(external))
+
+world_dir = repo / "worlds" / "alpha"
+(world_dir / "scripts").mkdir(parents=True)
+(world_dir / "cfg.json").write_text("{}", encoding="utf-8")
+(world_dir / "scripts" / "runner.py").write_text("# runner", encoding="utf-8")
+with mock.patch.object(run_mod, "ROOT", repo), \
+        mock.patch.object(run_mod, "WORLDS", repo / "worlds"):
+    check("run: world is found by name", run_mod.resolve("alpha") == world_dir.resolve())
+    with chdir(world_dir):
+        check("run: no argument means the current world",
+              run_mod.resolve(None) == world_dir.resolve())
+    with chdir(repo):
+        try:
+            run_mod.resolve(None)
+            crashed = False
+        except SystemExit:
+            crashed = True
+        check("run: bare repo root asks for a world name", crashed)
 
 print()
 if failures:

@@ -10,15 +10,15 @@
 | LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry (`scripts/llm.py:LLMClient`, `scripts/agents.py:LLMAgent`) | Genesis и целевой system message; `prompts/genesis.md` нет (в манифест не входит) |
 | 4 тулзы: `run_bash`, `memory_add/update/delete` (`scripts/tools.py:TOOLS_SCHEMA`) | Токенизатор: лимиты в символах, не в токенах |
 | Память агента на хосте, 1600 символов, атомарная запись (`scripts/memory.py:CHAR_LIMIT`) | Per-round safety timeout, харденинг контейнера |
-| Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Два `run.py` на одном чекпоинте не защищены от гонки; переименование `checkpoints`→`worlds` не сделано |
-| deploy → `checkpoints/`, `run.py` → docker compose + runner, машинный конфиг из корня (`deploy.py:next_checkpoint`, `run.py:main`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
+| Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Два `run.py` на одном мире не защищены от гонки (lock — [план]) |
+| deploy → `worlds/<имя>`, `run.py` по имени/`cwd`, машинный конфиг из корня (`deploy.py:next_world`, `run.py:main`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
 
 ## 2. Структура
 
 ```
 llm_sandbox/
 ├── run.py                  запуск мира: docker compose up + runner.py
-├── deploy.py               снимок среды по manifest.json в checkpoints/
+├── deploy.py               снимок среды по manifest.json в worlds/<имя>
 ├── manifest.json           whitelist копируемых файлов (15 записей)
 ├── cfg.json                проектный конфиг мира (18 строк)
 ├── docker-compose.yml      контейнер: ubuntu:22.04 + bind-mount ./fs:/root
@@ -30,7 +30,7 @@ llm_sandbox/
 ├── docs/                   консолидированный набор: README, architecture, state, setup, roadmap
 ├── resources/llama.cpp/    переносимая CUDA-сборка llama.cpp
 ├── resources/models/       пусто в этом клоне (модель берётся из кеша Ollama)
-├── checkpoints/            миры, создаёт deploy.py; в этом клоне пусто
+├── worlds/                 миры, создаёт deploy.py; в этом клоне пусто
 ├── logs/                   report.txt, setup.log, llama-server.log
 └── venv/                   Python 3.12.0; рантайму не нужен (pip-зависимостей нет)
 ```
@@ -81,9 +81,9 @@ llm_sandbox/
 
 ### 3.6 deploy и run
 
-`deploy.py` читает `manifest.json` (15 файлов), считает следующий номер `checkpoints/checkpoint_NNN` (`deploy.py:next_checkpoint`), копирует файлы в `<dst>.tmp`, затем переименовывает (`deploy.py:main`); отсутствующий файл — `skip`, ноль скопированных — ошибка, существующая пустая папка принимается, файл-цель отвергается. `setup.json` в манифесте (`manifest.json:7`), поэтому машинный снимок уезжает в каждый мир; но при запуске его перекрывает живой конфиг хоста (см. ниже).
+`deploy.py` читает `manifest.json` (15 файлов) и создаёт мир в `worlds/`: `python deploy.py <имя>` или следующий свободный `world_NNN` без имени, `--to` — явная папка. Копирование атомарное (`<dst>.tmp` → переименование); отсутствующий файл — `skip`, ноль скопированных — ошибка, существующая пустая папка принимается, файл-цель и запуск поверх корня отвергаются. `setup.json` в манифесте, поэтому машинный снимок уезжает в каждый мир; при запуске его перекрывает живой конфиг хоста (см. ниже).
 
-`run.py` ищет мир: явный аргумент (cwd → `ROOT/arg` → `ROOT/checkpoints/arg`), иначе **числовой максимум** `checkpoints/checkpoint_*` (`run.py:resolve`; миры с другим именем по умолчанию не находятся — задача `roadmap.md` этапа B). Проверяет наличие `scripts/runner.py`, `cfg.json`, `docker-compose.yml` (`run.py:main`), читает **корневой** `setup.json`: docker-путь (`LLM_SANDBOX_DOCKER`), образ (`CONTAINER_IMAGE`), порт; проверяет `/health` и падает с внятной ошибкой, если сервер мёртв (`run.py:main`). Затем создаёт `fs/`/`state/`, делает `docker compose up -d` и запускает `scripts/runner.py` тем же интерпретатором (`sys.executable`) с cwd мира.
+`run.py` находит мир так: явный аргумент — `cwd` → `ROOT/arg` → `ROOT/worlds/arg`; без аргумента — текущий каталог, если он похож на мир (`cfg.json` + `scripts/runner.py`), иначе перечисляет доступные миры и требует имя (`run.py:resolve`). Проверяет `scripts/runner.py`, `cfg.json`, `docker-compose.yml`; читает корневой `setup.json` (docker-путь, образ, порт) и падает с внятной ошибкой, если `/health` не отвечает. Затем создаёт `fs/`/`state/`, делает `docker compose up -d` и запускает `scripts/runner.py` тем же интерпретатором с cwd мира. Запуск мастер-дерева как мира запрещён отдельной ошибкой.
 
 ### 3.7 Контейнер
 
@@ -112,7 +112,7 @@ llm_sandbox/
 
 ### 4.2 `setup.json` — машинный кеш
 
-Пишется только `setup.py`, атомарно: `.tmp` + `os.replace` (`setup.py:Cache`). В git не входит (`.gitignore:10`); копируется в миры (`manifest.json:7`). Сейчас 28 ключей. **Порядок владения адресом сервера** (`runner.py:load_cfg`): `LLM_SANDBOX_LLM_PORT` от `run.py` → `setup.json.port` в мире → `cfg.json.llm.port`; `host` всегда `127.0.0.1`. Поэтому устаревший скопированный снимок не может перебить живой конфиг хоста, а `run.py` дополнительно проверяет `/health` до запуска мира. Остальные ключи нужны setup'у либо не читаются вовсе.
+Пишется только `setup.py`, атомарно: `.tmp` + `os.replace` (`setup.py:Cache`). В git не входит (`.gitignore`); копируется в миры (`manifest.json:7`). Сейчас 28 ключей. **Порядок владения адресом сервера** (`runner.py:load_cfg`): `LLM_SANDBOX_LLM_PORT` от `run.py` → `setup.json.port` в мире → `cfg.json.llm.port`; `host` всегда `127.0.0.1`. Поэтому устаревший скопированный снимок не может перебить живой конфиг хоста, а `run.py` дополнительно проверяет `/health` до запуска мира. Остальные ключи нужны setup'у либо не читаются вовсе.
 
 Write-only ключи (пишутся, не читаются нигде): `llama_cuda`, `llama_help_hash`, `gpu_name`,
 `vram_total_mib`, `llama_version_full` (дубль `llama_version`) — пишет `setup.py:phase_llama`;
@@ -248,6 +248,7 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 | B5: `StubAgent` и его конфиг мертвы | удалены; `AgentState` больше не содержит `behavior`, старый `world.json` читается с игнорированием лишних ключей (`runner.py:_agent_state`); протокол `Agent` остался для тестов |
 | B6: манифест ссылался на отсутствующий `genesis.md` | строка удалена, деплой копирует 15/15 файлов (`manifest.json`) |
 | B7: `deploy.py --to` падал на существующей пустой папке | пустая папка принимается, файл-цель отвергается, подсказка запуска верна и для внешней папки (`deploy.py:main`) |
+| B8: `run.py` видел только `checkpoint_<число>` | миры называются свободно: `python deploy.py <имя>` → `worlds/<имя>`; `run.py <имя>` или запуск из каталога мира; без аргумента из корня — список доступных миров (`deploy.py:next_world`, `run.py:resolve`) |
 | B9: обрыв рвал ход без retry, рукопожатие не резалось таймером | один retry в `LLMAgent`, `clock.clamp` на рукопожатие, сетевые ошибки оборачиваются (`agents.py:LLMAgent`, `llm.py:LLMClient`) |
 | B10: аргументы тулзов не валидировались | пустая команда, не-объект аргументов, мусорный `max_output_chars` и ошибки docker возвращаются как `{error}` (`tools.py:execute_tool`); исключение тулзы не рвёт ход (`agents.py:LLMAgent`) |
 | B11: запись памяти не атомарна | `.tmp` + `os.replace` (`memory.py:save`); битый JSON по-прежнему фатален (осталось) |
@@ -261,7 +262,6 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 
 | # | Уровень | Дефект | Улика |
 |---|---|---|---|
-| B8 | P1 | `run.py` без аргумента видит только `checkpoint_<число>`; миры с другим именем требуют явного пути | `run.py:resolve`; переименование в `worlds/` — этап B, `roadmap.md` |
 | B12 | P1 | Два `run.py` на одном мире гоняются: общий `world.json`, `log.jsonl`, `state/agents/*`, один контейнер; лока нет | `runner.py:Logger`, `run.py:main` |
 | B4 | P2 (решение) | Админ-broadcast противоречит дизайну («нет broadcast») и не имеет конфига/теста | `runner.py:load_broadcast`, `agents.py:LLMAgent`; решение — `roadmap.md` §4 |
 | B16 | P2 | «Токены» в логе — счётчики SSE-чанков, не токены | `llm.py:LLMClient`; лог `runner.py:Logger` |
@@ -299,7 +299,7 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 * **winnat/Hyper-V.** Служба резервирует диапазоны TCP-портов, и bind падает при пустом `netstat` (порт 9931 попадал в `[9850-9949]` после старта Docker — исторический замер). `setup.py` спрашивает `netsh ... show excludedportrange` и исключает диапазоны из выбора порта (`setup.py:excluded_port_ranges`), с явным предупреждением, что остановка winnat ломает NAT Docker (`setup.py:port_state`). Порт 8090 выбран свободным.
 * **Git Bash / MSYS.** Пути вида `/c/Users/...` нормализуются в `C:/...` (`setup.py:normalize_path`); `shutil.which` отдаёт приоритет `.exe`, потому что рядом с `docker.exe` лежит bash-обёртка (`setup.py:which_exe`). В Git Bash флаги на `/` конвертируются в пути — нужны двойные слэши (историческое наблюдение), а setup печатает `taskkill /PID ...` для ручного копирования (`setup.py:phase_report`) — в Git Bash такая строка как есть не сработает. Прогресс-строки не перерисовываются под mintty/pipe (`setup.py:Progress`).
 * **UTF-8.** Консоль обоих процессов переводится в UTF-8 через `reconfigure` с ошибкой-заменой: `runner.py`, `setup.py:_init_console`.
-* **Low integrity.** Репозиторий может быть Low-labelled (так делает песочница); venv внутри наследует метку и не может писать в `checkpoints/` или достучаться до Docker — setup проверяет это пробой (`setup.py:_venv_worlds_problem`), кладёт `venv_unusable` в кеш и советует системный Python (`setup.py:phase_python`). Рантайм запускается тем интерпретатором, которым вызван `run.py` (`run.py:main`), а setup миры больше не запускает (`setup.py:phase_smoke`).
+* **Low integrity.** Репозиторий может быть Low-labelled (так делает песочница); venv внутри наследует метку и не может писать в `worlds/` или достучаться до Docker — setup проверяет это пробой (`setup.py:_venv_worlds_problem`), кладёт `venv_unusable` в кеш и советует системный Python (`setup.py:phase_python`). Рантайм запускается тем интерпретатором, которым вызван `run.py` (`run.py:main`), а setup миры больше не запускает (`setup.py:phase_smoke`).
 * **TLS и зеркала.** GitHub может отдавать цепочку без промежуточного сертификата; клиент пробует проверенный TLS, затем непроверенный контекст с предупреждением, а целостность проверяет структурно (zip/GGUF) и по sha256 (`setup.py:_verified_ctx`). Для `github.com`/`api.github.com` перебираются зеркала (`setup.py:GH_API`).
 * **CUDA-сборка переносима.** `resources/llama.cpp` — распакованный релиз: `llama-server.exe` вместе с `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`, `ggml-cuda.dll`; отдельный CUDA Toolkit для запуска не нужен. Setup скачивает main-архив и cudart-архив подходящей версии (`setup.py:pick_llama_assets`).
 * **Драйвер против CUDA-версии.** Сборка выбирается по максимальной CUDA, которую поддерживает установленный драйвер (`setup.py:pick_llama_assets`); старый драйвер не загрузит новый runtime.
@@ -326,24 +326,24 @@ python tests\test_runtime.py
 (кроме ручных smoke-проверок), контейнерные тулзы. Покрытие `setup.py` — три файла выше,
 покрытие планировщика, памяти, конфигов и LLM-retry — `test_runtime.py`.
 
-Рабочие папки тестов — `tests/.work/<pid>/...` (`tests/test_setup_flows.py:23-24`, `tests/test_setup_scenarios.py:23-24`), gitignore (`.gitignore:20`). Сами тесты их не удаляют; каталог чистится вручную (снимок 2026-12-03: очищен).
+Рабочие папки тестов — `tests/.work/<pid>/...` (`tests/test_setup_flows.py:23-24`, `tests/test_setup_scenarios.py:23-24`), gitignore (`.gitignore`). Сами тесты их не удаляют; каталог чистится вручную (снимок 2026-12-03: очищен).
 
 ## 11. Артефакты и раскладка
 
 | Путь | Что это | В git | Состояние |
 |---|---|---|---|
-| `resources/llama.cpp/` | Переносимая CUDA-сборка llama.cpp (exe + dll) | нет (`.gitignore:15`) | работает, нужна setup'у |
-| `resources/models/` | Место для GGUF | нет (`.gitignore:12`) | пусто; модель берётся из кеша Ollama (`setup.json:428`) |
-| `checkpoints/` | Миры, создаются `deploy.py` | нет (`.gitignore:1`) | пусто; `checkpoint_NNN` нет ни одного. Остаток `setup_smoke/` удалён 2026-12-03 |
-| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore:13`) | только рабочие логи; разовые скрипты-пробы удалены 2026-12-03 |
-| `setup.json` | Машинный кеш, 28 ключей | нет (`.gitignore:10`) | пишется атомарно, копируется в миры (`manifest.json:7`) |
-| `venv/` | Python 3.12.0 | нет (`.gitignore:14`) | рантайму не нужен: pip-зависимостей нет |
-| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore:20`) | создаётся прогоном; на снимке 2026-12-03 очищен |
+| `resources/llama.cpp/` | Переносимая CUDA-сборка llama.cpp (exe + dll) | нет (`.gitignore`) | работает, нужна setup'у |
+| `resources/models/` | Место для GGUF | нет (`.gitignore`) | пусто; модель берётся из кеша Ollama (`setup.json:428`) |
+| `worlds/` | Миры, создаются `deploy.py` | нет (`.gitignore`) | пусто на снимке 2026-12-03; `checkpoint_NNN` и остаток `setup_smoke/` удалены |
+| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore`) | только рабочие логи; разовые скрипты-пробы удалены 2026-12-03 |
+| `setup.json` | Машинный кеш, 28 ключей | нет (`.gitignore`) | пишется атомарно, копируется в миры (`manifest.json:7`) |
+| `venv/` | Python 3.12.0 | нет (`.gitignore`) | рантайму не нужен: pip-зависимостей нет |
+| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore`) | создаётся прогоном; на снимке 2026-12-03 очищен |
 | `.refactor/` | Отчёты аудита и скрипт переноса ссылок | нет (untracked, локальный exclude) | временный материал рефакторинга; удаляется по завершении этапов A/B |
 
 В git: `run.py`, `deploy.py`, `manifest.json`, `cfg.json`, `docker-compose.yml`, `setup.py`, `scripts/`, `prompts/`, `tests/`, `docs/`; всё остальное из таблицы — машинное или сгенерированное.
 
-Исторические остатки: `.gitignore`-записи `worlds/`, `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` (планировавшийся переезд/старые пути). Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
+Исторические остатки: `.gitignore`-записи `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` удалены при чистке 2026-12-03; актуальны `worlds/`, `resources/`, `setup.json`, `logs/`, `venv/`, `tests/.work/`. Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
 
 ## 12. Второй ПК
 

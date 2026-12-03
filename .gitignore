@@ -1,20 +1,20 @@
-checkpoints/
+# runtime worlds of the sandbox
 worlds/
+
+# python
 __pycache__/
 *.pyc
-kv/
-long.txt
-Modelfile
 
-# машинный кеш сетапа и загруженные артефакты
+# machine cache written by setup.py, never committed
 setup.json
 setup.json.tmp
-models/
-logs/
-venv/
+
+# downloaded/installed resources (portable llama.cpp, models, venv)
 resources/
 llama.cpp/
-.test_tmp/
-.test_tmp_*/
-.tmp/
+models/
+venv/
+logs/
+
+# test working dirs
 tests/.work/

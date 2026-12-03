@@ -17,7 +17,7 @@
 
 | Фаза | Что делает | Что меняет на машине | Ключи `setup.json` |
 |---|---|---|---|
-| `python` | проверяет интерпретатор ≥3.10, ищет/ставит Python, создаёт и валидирует `venv/`, проверяет запись в `checkpoints/`, ставит `requirements.txt` (сейчас его нет) | создаёт `venv/`; может поставить `Python.Python.3.12` через winget (UAC); создаёт `checkpoints/`; может пересоздать сломанный venv | `python`, `venv`, `venv_unusable` |
+| `python` | проверяет интерпретатор ≥3.10, ищет/ставит Python, создаёт и валидирует `venv/`, проверяет запись в `worlds/`, ставит `requirements.txt` (сейчас его нет) | создаёт `venv/`; может поставить `Python.Python.3.12` через winget (UAC); создаёт `worlds/`; может пересоздать сломанный venv | `python`, `venv`, `venv_unusable` |
 | `docker` | находит `docker.exe`, различает «демон не отвечает» и «канал недоступен», при согласии запускает Docker Desktop, проверяет compose v2 и образ `ubuntu:22.04` | может поставить Docker Desktop через winget; запускает Docker Desktop; может скачать образ (~30 MiB) | `docker`, `docker_desktop`, `docker_autostart_ok`, `compose_version`, `image` |
 | `llama` | ищет `llama-server.exe`/`llama.exe`, иначе ставит CUDA-сборку в `resources/llama.cpp`; читает `--version`/`--help`, требует `--jinja`, собирает множество флагов сборки, снимает GPU/VRAM/RAM | скачивает и распаковывает сборку (~730 MiB zip+cudart по подсказке кода) в `resources/llama.cpp`; PATH и реестр не трогает | `llama_exe`, `llama_subcmd`, `llama_exe_stamp`, `llama_flags`, `llama_version`, `llama_version_full`, `llama_help_hash`, `llama_tag`, `llama_cuda`, `gpu_name`, `vram_free_mib`, `vram_total_mib`, `ram_total_mib` |
 | `model` | переиспользует валидный `.gguf` из кеша; иначе показывает локальные (`resources/models/` + Ollama-блоб) и спрашивает номер/путь/имя; для имени — поиск на HuggingFace, список квантов, чтение GGUF-заголовка по Range | может скачать GGUF в `resources/models/`; удаляет `.part` при несовпадении размера/`sha256` | `model_path`, `model_size_mib`, `model_arch`, `model_ctx_train`, `model_has_template`, `model_fingerprint`, `model_sha256`, `model_repo` |
@@ -96,7 +96,7 @@ L1/L2-смоука и флагов LLM-проверок не существуе�
 - Схема выводится из кода, а не из рукописного списка: код может записать 35 data-ключей (плюс
   `_version`); в живом снимке 2026-12-03 — 27 data-ключей + `_version`. Полный состав —
   все `cache.set(...)` в `setup.py`.
-- `setup.json` целиком копируется в чекпоинт мира через `manifest.json:7`, поэтому у мира есть своя
+- `setup.json` целиком копируется в каталог мира через `manifest.json:7`, поэтому у мира есть своя
   копия машинного кеша.
 
 | Группа | Ключи (все, что пишет код) |
@@ -146,7 +146,7 @@ python → docker → llama → model → port → context → server → smoke 
 
 | Фаза | Что проверяется | Когда спрашивает | Что чинит |
 |---|---|---|---|
-| python | кешированный python существует и запускается; venv-python работает; запись в `checkpoints/`; `requirements.txt` | никогда (winget-установка Python — без вопроса) | сбрасывает кешированный python, если он перестал запускаться; ставит Python через winget; создаёт/пересоздаёт venv; помечает `venv_unusable`; ставит requirements |
+| python | кешированный python существует и запускается; venv-python работает; запись в `worlds/`; `requirements.txt` | никогда (winget-установка Python — без вопроса) | сбрасывает кешированный python, если он перестал запускаться; ставит Python через winget; создаёт/пересоздаёт venv; помечает `venv_unusable`; ставит requirements |
 | docker | путь `*.exe`; `docker version --format {{.Server.Version}}` → `up/denied/down`; compose v2; `docker image inspect ubuntu:22.04` | установка Docker (`y/n`), автозапуск (один раз, согласие кешируется), pull образа (`y/n`) | ставит Docker Desktop; запускает Desktop и ждёт демон до 300 с; качает образ |
 | llama | `llama_exe` существует; отпечаток `stamp(exe)+llama_flags`; `--version`, `--help`; наличие GPU/VRAM | установка CUDA-сборки (`y/n`) | скачивает/распаковывает сборку; при провале сбрасывает `llama_exe/subcmd/stamp/flags` |
 | model | `model_path` существует и это GGUF; иначе таблица локальных (имя, размер, arch, вердикты влезания) | модель (номер/путь/имя, без дефолта), квант, скачивание с HF (дефолт `n`) | сохраняет запись модели; качает файл с Range-докачкой и `sha256` |
@@ -204,8 +204,8 @@ python → docker → llama → model → port → context → server → smoke 
 
 **Итоговый отчёт** (`phase_report`, `setup.py:phase_report`): таблица `component | state | value`
 (слова-статусы), блок VRAM «свободно/всего, занято» (список процессов-держателей печатает фаза
-`model` через `show_vram`), URL/PID сервера и команда остановки, блок `next:` с `python deploy.py` и
-`python run.py`, число предупреждений. `logs/report.txt` пишется всегда, включая `--check`.
+`model` через `show_vram`), URL/PID сервера и команда остановки, блок `next:` с
+`python deploy.py <name>` и `python run.py <name>`, число предупреждений. `logs/report.txt` пишется всегда, включая `--check`.
 «Что изменилось» читается по словам `configured` и значениям таблицы; отдельного блока «что
 осталось» нет — вместо него число предупреждений, а «что дальше» — блок `next:`. Строка smoke
 показывает `compose only` только если фаза действительно отработала; строка server показывает
@@ -220,7 +220,7 @@ python → docker → llama → model → port → context → server → smoke 
 
 | Ресурс | Путь | Политика |
 |---|---|---|
-| llama.cpp | `resources/llama.cpp/` (`TOOLS_DIR`) | переносимая CUDA-сборка: zip + `cudart`, распаковка на месте; **не системная установка** — PATH, реестр, меню «Пуск» не трогаются; старые корневые `llama.cpp/` и `models/` код не ищет (`.gitignore:12,16` — легаси) |
+| llama.cpp | `resources/llama.cpp/` (`TOOLS_DIR`) | переносимая CUDA-сборка: zip + `cudart`, распаковка на месте; **не системная установка** — PATH, реестр, меню «Пуск» не трогаются; старые корневые `llama.cpp/` и `models/` код не ищет (`.gitignore,16` — легаси) |
 | модели | `resources/models/` (`MODELS_DIR`) | скачанные GGUF; старые модели не удаляются при смене модели |
 | ollama-блобы | `~/.ollama/models/` | читаются как источник готовых GGUF (manifest → blob); ничего не копируется |
 | venv | `venv/` | создаётся в репозитории; gitignored |
@@ -273,7 +273,7 @@ will ask on a run`, `port works`, `context/server/smoke skipped`,
 
 Что произойдёт при обычном запуске:
 
-1. `python` — создаст `venv/`, проверит запись в `checkpoints/`; при отсутствии Python 3.10+ поставит
+1. `python` — создаст `venv/`, проверит запись в `worlds/`; при отсутствии Python 3.10+ поставит
    его через winget (UAC может показать Windows).
 2. `docker` — если CLI нет, спросит и поставит Docker Desktop через winget; если демон не запущен,
    с согласия поднимет Desktop и подождёт до 300 с (первый старт WSL2/лицензия требует ручных

@@ -484,10 +484,10 @@ Your turn begins now.
 
 Две команды с жёстким разделением ролей:
 
-- **`deploy.py`** — снимок проекта в новый каталог мира строго по `manifest.json`: точные имена файлов, без glob и папок; атомарно (`<target>.tmp`, затем переименование, при прерывании `.tmp` удаляется); контейнер не запускает; отсутствующий файл — warning, а если не скопировано ничего — ошибка. **[сейчас]** `deploy.py:main`.
+- **`deploy.py`** — снимок проекта в новый каталог мира строго по `manifest.json`: точные имена файлов, без glob и папок; атомарно (`<target>.tmp`, затем переименование, при прерывании `.tmp` удаляется); контейнер не запускает; имя мира свободное (`python deploy.py <имя>` → `worlds/<имя>`), без имени — следующий `world_NNN`. **[сейчас]** `deploy.py:main`.
 - **`run.py`** — из каталога мира поднимает контейнер (`docker compose up -d`) и запускает `scripts/runner.py` с `cwd` мира; имя контейнера `sbx-<имя мира>`, образ — из корневого `setup.json.image` (дефолт `ubuntu:22.04`), docker-путь и порт оттуда же; перед запуском проверяется `/health`; bind mount `./fs:/root`. **[сейчас]** `run.py:main`, `docker-compose.yml:7–8`.
 
-Каталог миров: сейчас `checkpoints/checkpoint_NNN` (`deploy.py:next_checkpoint`, `run.py:resolve`). Переименование `checkpoints/` → `worlds/`, адресация `deploy.py <имя>` и запуск `run.py` от `cwd` мира — **[план]** (зафиксировано как следующий этап рефакторинга, порядок работ — [`roadmap.md`](roadmap.md)).
+Каталог миров: `worlds/<имя>` (`deploy.py:next_world`, `run.py:resolve`); адресация `deploy.py <имя>` и запуск `run.py <имя>` или из `cwd` мира — **[сейчас]**. Гонка двух `run.py` на одном мире (lock) — **[план]**, порядок работ — [`roadmap.md`](roadmap.md).
 
 `manifest.json` — whitelist, включая `scripts/*.py` и `setup.json` (15 файлов); `prompts/genesis.md` из манифеста удалён до реализации genesis (§6). `setup.json` в снимке означает, что мир несёт машинный кеш (порт, абсолютные пути); при запуске его перекрывают docker-путь, образ и порт из живого `setup.json` хоста, а `/health` проверяется до старта (см. [`state.md`](state.md) §3.6); окончательное решение о переносимости — [`roadmap.md`](roadmap.md) §4.
 

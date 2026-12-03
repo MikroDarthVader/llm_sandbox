@@ -1238,7 +1238,7 @@ def _probe_writable(worlds: Path, python: str, tag: str) -> str:
 
 def _worlds_dir_problem() -> str:
     """Can setup itself write where the worlds live? Empty string = yes."""
-    worlds = REPO_ROOT / "checkpoints"
+    worlds = REPO_ROOT / "worlds"
     try:
         worlds.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1254,7 +1254,7 @@ def _venv_worlds_problem(venv_python: Path) -> str:
     inside a Low-labelled directory inherits the label, so its python runs as
     Low and cannot write to normal directories (WinError 5) or reach Docker.
     """
-    worlds = REPO_ROOT / "checkpoints"
+    worlds = REPO_ROOT / "worlds"
     problem = _probe_writable(worlds, str(venv_python), "venv")
     return f"venv cannot write to {worlds} ({problem})" if problem else ""
 
@@ -2628,9 +2628,8 @@ def phase_report(cache: Cache, args) -> str:
         emit(f"\n  server: http://127.0.0.1:{port} (pid {server_pid})")
         emit(f"  stop: taskkill /PID {server_pid} /T /F")
     emit("\n  next:")
-    emit("    python deploy.py            # snapshot the current environment "
-          "into checkpoints/")
-    emit("    python run.py               # one run in the fresh snapshot")
+    emit("    python deploy.py <name>       # snapshot the environment into worlds/")
+    emit("    python run.py <name>         # one run in that world")
     if _WARNINGS:
         emit(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
     try:

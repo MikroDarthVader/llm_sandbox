@@ -1,4 +1,9 @@
-"""Snapshot the current environment into a new world directory (manifest whitelist).
+"""Snapshot the current environment into a world directory (manifest whitelist).
+
+Usage:
+    python deploy.py              # next free name: worlds/world_001, world_002, ...
+    python deploy.py my_world     # worlds/my_world
+    python deploy.py --to path    # explicit directory (inside or outside the repo)
 
 Only copies files: the container and the runner are started by run.py.
 """
@@ -10,6 +15,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+WORLDS = ROOT / "worlds"
+NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def load_manifest() -> list[str]:
@@ -22,15 +29,16 @@ def load_manifest() -> list[str]:
     return items
 
 
-def next_checkpoint() -> Path:
-    base = ROOT / "checkpoints"
-    base.mkdir(exist_ok=True)
-    numbers = [int(m.group(1)) for path in base.iterdir()
-               if path.is_dir() and (m := re.fullmatch(r"checkpoint_(\d+)", path.name))]
-    return base / f"checkpoint_{max(numbers, default=0) + 1:03d}"
+def next_world() -> Path:
+    WORLDS.mkdir(exist_ok=True)
+    numbers = [int(m.group(1)) for path in WORLDS.iterdir()
+               if path.is_dir() and (m := re.fullmatch(r"world_(\d+)", path.name))]
+    return WORLDS / f"world_{max(numbers, default=0) + 1:03d}"
 
 
 def launch_hint(target: Path) -> str:
+    if target.parent == WORLDS:
+        return target.name
     try:
         return str(target.relative_to(ROOT))
     except ValueError:
@@ -39,10 +47,19 @@ def launch_hint(target: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="snapshot the environment into a world")
-    parser.add_argument("--to", type=Path, default=None)
+    parser.add_argument("name", nargs="?",
+                        help="world name under worlds/ (default: next free world_NNN)")
+    parser.add_argument("--to", type=Path, default=None,
+                        help="explicit target directory instead of worlds/<name>")
     args = parser.parse_args()
-    items = load_manifest()
-    dst = (args.to or next_checkpoint()).resolve()
+    if args.name and args.to:
+        sys.exit("error: use either a world name or --to, not both")
+    if args.name:
+        if not NAME_RE.fullmatch(args.name) or args.name in (".", ".."):
+            sys.exit("error: a world name may contain only letters, digits, '.', '_', '-'")
+        dst = (WORLDS / args.name).resolve()
+    else:
+        dst = (args.to or next_world()).resolve()
     if dst == ROOT:
         sys.exit("error: refusing to deploy over the source directory")
     if dst.exists():
@@ -51,6 +68,7 @@ def main() -> None:
         if any(dst.iterdir()):
             sys.exit(f"error: target not empty: {dst}")
         dst.rmdir()                       # rename() needs the path to be free
+    items = load_manifest()
     tmp = dst.with_name(dst.name + ".tmp")
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
