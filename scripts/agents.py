@@ -25,7 +25,7 @@ class LLMAgent:
     RETRIES = 2          # design promised one retry, then forfeit the turn
 
     def __init__(self, state: AgentState, client, cfg, system_prompt, task,
-                 container, state_dir="state"):
+                 container, state_dir="world_state"):
         self.name = state.name
         self._client = client
         self._cfg = cfg

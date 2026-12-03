@@ -20,24 +20,35 @@ try:
 except Exception:                                # noqa: BLE001
     pass
 
-STATE = Path("state")
+STATE = Path("world_state")
 _stop = {"flag": False}
+PAUSE_HINT = ("      [pause pending] the round finishes, then the pause menu opens; "
+              "Ctrl+C again = exit now (this round is not counted)")
 
 
 def _sigint(sig, frm):
     if _stop["flag"]:
         raise KeyboardInterrupt          # second Ctrl+C = hard exit
     _stop["flag"] = True
-    print("\n[stop requested: finishing current round, then pause]")
+    print("\n[ctrl+c] pause requested: finishing the current round, "
+          "then the pause menu opens")
+    print("[ctrl+c] press Ctrl+C again to exit now "
+          "(the current round is not counted)")
 
 
 class Logger:
-    """Console (ASCII) + state/log.jsonl mirror. Full generation texts kept."""
+    """Console (ASCII) + world_state/logs/log.jsonl mirror. Full generation texts kept."""
 
     def __init__(self):
-        STATE.mkdir(exist_ok=True)
-        self._f = open(STATE / "log.jsonl", "a", encoding="utf-8")
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / "logs").mkdir(parents=True, exist_ok=True)
+        self._f = open(STATE / "logs" / "log.jsonl", "a", encoding="utf-8")
         self._buf: dict[str, list[str]] = {}
+
+    @staticmethod
+    def _pause_pending() -> None:
+        if _stop["flag"]:
+            print(PAUSE_HINT)
 
     def _j(self, event, **kw):
         self._f.write(json.dumps({"t": round(time.time(), 3), "event": event, **kw},
@@ -49,6 +60,7 @@ class Logger:
               f"| {each:.2f}s each")
         print(f"    order: {' -> '.join(order)}")
         self._j("round_start", round=n, pool_s=pool, each_s=each, order=order)
+        self._pause_pending()
 
     def turn_start(self, name, budget):
         print(f"\n  > {name} budget {budget:.2f}s")
@@ -89,11 +101,13 @@ class Logger:
         print(line)
         self._j("turn", agent=r.agent, budget_s=r.budget_s, elapsed_s=r.elapsed_s,
                 ended_by=r.ended_by, actions=r.actions, note=r.note)
+        self._pause_pending()
 
     def round_end(self, n, wall, pool, results):
         print(f"\n=== ROUND {n} END === wall {wall:.2f}s of {pool:.2f}s "
               f"| {max(0.0, pool - wall):.2f}s saved")
         self._j("round_end", round=n, wall_s=wall, pool_s=pool)
+        self._pause_pending()
 
     def summary(self, reports):
         wall = sum(r.wall_s for r in reports)
@@ -131,7 +145,7 @@ def load_world(cfg) -> WorldState:
             world = WorldState(round=int(data["round"]),
                                agents=[_agent_state(a) for a in data["agents"]])
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-            sys.exit(f"error: state/world.json is unreadable ({exc}); "
+            sys.exit(f"error: world_state/world.json is unreadable ({exc}); "
                      "fix it or remove it to start from cfg.json")
         print(f"[resume] world.json found: continuing after round {world.round}")
         return world
@@ -140,7 +154,7 @@ def load_world(cfg) -> WorldState:
 
 
 def save_world(world):
-    STATE.mkdir(exist_ok=True)
+    STATE.mkdir(parents=True, exist_ok=True)
     tmp = STATE / "world.json.tmp"
     tmp.write_text(json.dumps({"round": world.round,
                                "agents": [asdict(a) for a in world.agents]},
@@ -173,6 +187,9 @@ def save_broadcast(text, round_n):
 def pause(world):
     """False = save & quit. Typed text becomes next round's broadcast."""
     print(f"\n--- pause after round {world.round} (world saved) ---")
+    print("  Enter = continue; 'exit' = quit; any other text = message to all "
+          "agents in the next round")
+    print("  Ctrl+C now = save and quit (the world stays saved)")
     try:
         message = input("broadcast to agents (Enter=continue, 'exit'=quit): ").strip()
     except EOFError:
@@ -271,6 +288,8 @@ def main() -> int:
                     break
     except KeyboardInterrupt:
         print("\n[hard stop]")
+        print("[hard stop] the current round was not counted and is replayed on "
+              "resume; the lock was released, the world stays saved")
         save_world(world)
     if reports:
         log.summary(reports)

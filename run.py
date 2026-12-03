@@ -4,8 +4,8 @@ Usage:
     python run.py            # from a deployed world, or from the repository root
 
 run.py does not choose or accept a world: it runs the directory you are standing
-in. The repository root is a valid world too - its runtime artifacts (state/,
-fs/) are gitignored, so running in place does not pollute the commit.
+in. The repository root is a valid world too - its runtime artifacts
+(world_state/) are gitignored, so running in place does not pollute the commit.
 
 Machine facts (docker binary, image, llama-server port) come from setup.json next
 to run.py; inside a copied world that is the copied snapshot, and /health is
@@ -44,7 +44,7 @@ def load_json(path: Path, what: str) -> dict:
 
 def acquire_lock(world: Path) -> Path:
     """One writer per world: a second run.py must not race world.json/logs."""
-    state = world / "state"
+    state = world / "world_state"
     state.mkdir(parents=True, exist_ok=True)
     lock = state / "run.lock"
     try:
@@ -91,8 +91,10 @@ def main() -> int:
         sys.exit(f"error: llama-server is not reachable on 127.0.0.1:{port} - "
                  "run 'python setup.py' first")
 
-    (target / "fs").mkdir(exist_ok=True)
-    (target / "state").mkdir(exist_ok=True)
+    # One directory for everything the world produces: round log, agent memory,
+    # world.json, broadcast and the container bind mount.
+    state_root = target / "world_state"
+    (state_root / "fs").mkdir(parents=True, exist_ok=True)
     lock = acquire_lock(target)
     env = os.environ.copy()
     env["CONTAINER_NAME"] = f"sbx-{target.name}"

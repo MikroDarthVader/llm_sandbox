@@ -38,7 +38,7 @@ TOOLS_SCHEMA = [
 
 
 def execute_tool(name, args, clock, container, round_n,
-                 agent="", state_dir="state", hard_cap=8000):
+                 agent="", state_dir="world_state", hard_cap=8000):
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
     if not isinstance(args, dict):

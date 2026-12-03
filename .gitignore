@@ -2,8 +2,7 @@
 worlds/
 
 # runtime artifacts when the repository root itself runs as a world
-/state/
-/fs/
+/world_state/
 
 # python
 __pycache__/

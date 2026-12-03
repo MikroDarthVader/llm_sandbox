@@ -43,7 +43,7 @@
 | LLM-клиент | **[сейчас]** потоковый клиент, обрыв по таймеру, tool calls, один retry | `scripts/llm.py:LLMClient`, `scripts/agents.py:LLMAgent` |
 | `run_bash` | **[сейчас]** | `scripts/tools.py:TOOLS_SCHEMA, 40–78`: `docker exec`, объединённый вывод, кап 8000 символов |
 | Память | **[сейчас]** пул заметок и 3 write-метода; лимит в токенах — **[план]** | `scripts/memory.py–77`, `scripts/tools.py:TOOLS_SCHEMA`; сейчас 1600 символов (`scripts/memory.py:CHAR_LIMIT`) |
-| Персистентность мира | **[сейчас]** | `state/world.json` атомарно (`scripts/runner.py:load_world`), resume с сохранённого раунда; журнал `state/log.jsonl` (`scripts/runner.py:Logger`) |
+| Персистентность мира | **[сейчас]** | `world_state/world.json` атомарно (`scripts/runner.py:load_world`), resume с сохранённого раунда; журнал `world_state/logs/log.jsonl` (`scripts/runner.py:Logger`); там же память агентов, broadcast и bind-mount `world_state/fs` |
 | deploy / run | **[сейчас]** две команды | `deploy.py:main` (снимок по `manifest.json`), `run.py:main` (контейнер и раннер) |
 | Чаты | **[план]** | кода нет; проект — §3.6 и §4 |
 | Proposals и голосования | **[план]** | кода нет; проект — §3.4 и §4 |
@@ -132,7 +132,7 @@ Fail-fast на чтениях: если `read_chat` или `search_messages` в�
 
 `run_bash(command, max_output_chars=500)`: вывод усекается, а не fail-fast — команда уже выполнилась; целевой формат усечения — с маркером в тексте. Дефолт 500 символов; потолок по токенизатору с резервом ~10% контекста — [план]. Команда исполняется через `docker exec` с таймаутом, зажатым остатком бюджета хода и safety-net для самого docker. Silent mode — нативно: `curl ... > /dev/null 2>&1`, отдельный параметр не нужен.
 
-Хранилище — bind mount `./fs:/root` внутри каталога мира; файлы переживают раунды и перезапуск контейнера, мир остаётся самодостаточным. Именованный том из раннего дизайна не используется.
+Хранилище — один каталог состояния мира `world_state/` в каталоге мира: `fs/` (bind-mount `./world_state/fs:/root`), `logs/log.jsonl` (таймлайн раундов), `agents/`, `admin/broadcast.json`, `world.json` и `run.lock`. Файлы переживают раунды и перезапуск контейнера, мир остаётся самодостаточным. Именованный том из раннего дизайна не используется; отдельного каталога `env` нет — раннее имя путалось с `venv`.
 
 Фоновые процессы живут между раундами: dev-сервер, поднятый на порту в одном раунде, тестируется в следующем — координация через чаты, без планировщика. Сироты фоновых процессов — дыра, принятая дизайном.
 
@@ -485,9 +485,9 @@ Your turn begins now.
 Две команды с жёстким разделением ролей:
 
 - **`deploy.py`** — снимок проекта в новый каталог мира строго по `manifest.json`: точные имена файлов, без glob и папок; атомарно (`<target>.tmp`, затем переименование, при прерывании `.tmp` удаляется); контейнер не запускает; имя мира свободное (`python deploy.py <имя>` → `worlds/<имя>`), без имени — следующий `world_NNN`. **[сейчас]** `deploy.py:main`.
-- **`run.py`** — из каталога мира поднимает контейнер (`docker compose up -d`) и запускает `scripts/runner.py` с `cwd` мира; имя контейнера `sbx-<имя мира>`, образ — из корневого `setup.json.image` (дефолт `ubuntu:22.04`), docker-путь и порт оттуда же; перед запуском проверяется `/health`; bind mount `./fs:/root`. **[сейчас]** `run.py:main`, `docker-compose.yml:7–8`.
+- **`run.py`** — из каталога мира поднимает контейнер (`docker compose up -d`) и запускает `scripts/runner.py` с `cwd` мира; имя контейнера `sbx-<имя мира>`, образ — из корневого `setup.json.image` (дефолт `ubuntu:22.04`), docker-путь и порт оттуда же; перед запуском проверяется `/health`; bind mount `./world_state/fs:/root`. **[сейчас]** `run.py:main`, `docker-compose.yml:7–8`.
 
-Каталог миров: `worlds/<имя>` (`deploy.py:next_world`). Быстрый изолированный прогон: `python deploy.py` без имени создаёт следующий `world_NNN`, `deploy.py <имя>` — именованный мир. **`run.py` принимает только текущий каталог** — `cd <world> && python run.py`, без аргументов и без выбора «последнего» мира (`run.py:current_world`). Корень репозитория — тоже допустимый мир: `python run.py` на месте, его `state/` и `fs/` в `.gitignore`. Один писатель на мир — **lock** `state/run.lock`, второй одновременный `run.py` отказывается (`run.py:acquire_lock`). Порядок работ — [`roadmap.md`](roadmap.md).
+Каталог миров: `worlds/<имя>` (`deploy.py:next_world`). Быстрый изолированный прогон: `python deploy.py` без имени создаёт следующий `world_NNN`, `deploy.py <имя>` — именованный мир. **`run.py` принимает только текущий каталог** — `cd <world> && python run.py`, без аргументов и без выбора «последнего» мира (`run.py:current_world`). Корень репозитория — тоже допустимый мир: `python run.py` на месте, его `world_state/` в `.gitignore`. Один писатель на мир — **lock** `world_state/run.lock`, второй одновременный `run.py` отказывается (`run.py:acquire_lock`). Порядок работ — [`roadmap.md`](roadmap.md).
 
 `manifest.json` — whitelist, включая `scripts/*.py` и `setup.json` (15 файлов); `prompts/genesis.md` из манифеста удалён до реализации genesis (§6). `setup.json` в снимке означает, что мир несёт машинный кеш (порт, абсолютные пути); при запуске его перекрывают docker-путь, образ и порт из живого `setup.json` хоста, а `/health` проверяется до старта (см. [`state.md`](state.md) §3.6); окончательное решение о переносимости — [`roadmap.md`](roadmap.md) §4.
 

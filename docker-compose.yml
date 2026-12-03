@@ -5,4 +5,4 @@ services:
     command: ["sleep", "infinity"]
     working_dir: /root
     volumes:
-      - ./fs:/root
+      - ./world_state/fs:/root

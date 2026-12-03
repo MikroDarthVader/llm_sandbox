@@ -5,6 +5,8 @@ memory pool, tool validation, the LLM retry and an empty round.
 
     python tests/test_runtime.py
 """
+import contextlib
+import io
 import json
 import os
 import socket
@@ -106,6 +108,23 @@ with mock.patch.object(runner, "STATE", state_dir):
     broadcast.parent.mkdir(parents=True, exist_ok=True)
     broadcast.write_text("{broken", encoding="utf-8")
     check("world: corrupt broadcast is ignored", runner.load_broadcast(1) == "")
+
+# --- world_state layout and pause hint ----------------------------------
+layout_root = temp_dir() / "world_state"
+with mock.patch.object(runner, "STATE", layout_root):
+    logger = runner.Logger()
+    check("world_state: round log lives under logs/",
+          (layout_root / "logs" / "log.jsonl").is_file())
+    logger._f.close()
+buffer = io.StringIO()
+runner._stop["flag"] = True
+try:
+    with contextlib.redirect_stdout(buffer):
+        runner.Logger._pause_pending()
+finally:
+    runner._stop["flag"] = False
+check("pause: the pending hint is printed", "pause pending" in buffer.getvalue(),
+      buffer.getvalue().strip())
 
 # --- memory pool ---------------------------------------------------------
 memory_dir = temp_dir()

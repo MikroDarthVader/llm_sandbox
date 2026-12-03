@@ -10,7 +10,7 @@
 | LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry (`scripts/llm.py:LLMClient`, `scripts/agents.py:LLMAgent`) | Genesis и целевой system message; `prompts/genesis.md` нет (в манифест не входит) |
 | 4 тулзы: `run_bash`, `memory_add/update/delete` (`scripts/tools.py:TOOLS_SCHEMA`) | Токенизатор: лимиты в символах, не в токенах |
 | Память агента на хосте, 1600 символов, атомарная запись (`scripts/memory.py:CHAR_LIMIT`) | Per-round safety timeout, харденинг контейнера |
-| Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Харденинг контейнера, per-round safety timeout, токенизатор |
+| Персистентность мира: `world_state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Харденинг контейнера, per-round safety timeout, токенизатор |
 | deploy → `worlds/<имя>`, `run.py` запускает **текущий каталог** (`cd <world> && python run.py`), машинный конфиг из корня/копии (`deploy.py:next_world`, `run.py:current_world`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
 
 ## 2. Структура
@@ -21,7 +21,7 @@ llm_sandbox/
 ├── deploy.py               снимок среды по manifest.json в worlds/<имя>
 ├── manifest.json           whitelist копируемых файлов (15 записей)
 ├── cfg.json                проектный конфиг мира (18 строк)
-├── docker-compose.yml      контейнер: ubuntu:22.04 + bind-mount ./fs:/root
+├── docker-compose.yml      контейнер: ubuntu:22.04 + bind-mount ./world_state/fs:/root
 ├── setup.py                установщик окружения (9 фаз; тема setup.md)
 ├── setup.json              машинный кеш, gitignore, в мир копируется
 ├── scripts/                7 модулей рантайма (таблица ниже)
@@ -31,6 +31,7 @@ llm_sandbox/
 ├── resources/llama.cpp/    переносимая CUDA-сборка llama.cpp
 ├── resources/models/       пусто в этом клоне (модель берётся из кеша Ollama)
 ├── worlds/                 миры, создаёт deploy.py; в этом клоне пусто
+├── world_state/            состояние мира, если играем в корне (логи, агенты, fs, lock)
 ├── logs/                   report.txt, setup.log, llama-server.log
 └── venv/                   Python 3.12.0; рантайму не нужен (pip-зависимостей нет)
 ```
@@ -69,25 +70,25 @@ llm_sandbox/
 
 ### 3.4 Память
 
-`CHAR_LIMIT = 1600` символов — приближение «400 токенов × 4» (`memory.py:CHAR_LIMIT`). Данные: `state/agents/<name>.json` (`memory.py:_path`), `{memory: [{id, text}], next_id}`. Id монотонные и не переиспользуются (`memory.py:apply`). API write-only: три метода, чтения нет — память целиком рендерится в system message (`memory.py:render`; `agents.py:LLMAgent`). Снимок берётся **в начале хода** (`agents.py:LLMAgent`), поэтому `memory_*` внутри хода меняют диск, но не текущее сообщение; новый снимок — со следующего хода. Это осознанно ради префикс-кеша (см. §5). Ответы: `{ok, usage_pct}` либо `{error}`; проценты считаются от символов (`memory.py:apply`).
+`CHAR_LIMIT = 1600` символов — приближение «400 токенов × 4» (`memory.py:CHAR_LIMIT`). Данные: `world_state/agents/<name>.json` (`memory.py:_path`), `{memory: [{id, text}], next_id}`. Id монотонные и не переиспользуются (`memory.py:apply`). API write-only: три метода, чтения нет — память целиком рендерится в system message (`memory.py:render`; `agents.py:LLMAgent`). Снимок берётся **в начале хода** (`agents.py:LLMAgent`), поэтому `memory_*` внутри хода меняют диск, но не текущее сообщение; новый снимок — со следующего хода. Это осознанно ради префикс-кеша (см. §5). Ответы: `{ok, usage_pct}` либо `{error}`; проценты считаются от символов (`memory.py:apply`).
 
 Хрупкость: `save` атомарна (`.tmp` + `os.replace`, `memory.py:save`), но битый JSON после ручного вмешательства делает `load` исключением в начале каждого хода (`memory.py:load`, `agents.py:LLMAgent`), и агент не восстанавливается.
 
 ### 3.5 Персистентность мира и пауза
 
-`state/world.json` хранит `{round, agents}`; запись атомарная — `.tmp` + `Path.replace` (`runner.py:save_world`), без fsync. При старте, если файл есть, мир продолжается с сохранённого раунда (`runner.py:load_world`); иначе агенты берутся из `cfg.agents` (`runner.py:load_world`). Изменения `cfg.agents` на существующем мире игнорируются.
+`world_state/world.json` хранит `{round, agents}`; запись атомарная — `.tmp` + `Path.replace` (`runner.py:save_world`), без fsync. При старте, если файл есть, мир продолжается с сохранённого раунда (`runner.py:load_world`); иначе агенты берутся из `cfg.agents` (`runner.py:load_world`). Изменения `cfg.agents` на существующем мире игнорируются. Всё состояние мира живёт в одном каталоге `world_state/`: `world.json`, `logs/log.jsonl` (таймлайн раундов), `agents/` (память), `admin/broadcast.json`, `run.lock`, `fs/` (bind-mount контейнера).
 
-Сигналы: первый Ctrl+C ставит флаг «доиграть раунд» (`runner.py:_sigint`), после раунда мир сохраняется (`runner.py:main`) и открывается интерактивная пауза (`runner.py:pause`): Enter — продолжать, `exit` — выйти, любой другой текст сохраняется как `state/admin/broadcast.json` на следующий раунд (`runner.py:save_broadcast`) и вставляется каждому агенту в user-сообщение (`runner.py:main`, `agents.py:LLMAgent`). Второй Ctrl+C — жёсткий выход: **недоигранный раунд не засчитывается** и повторится при resume (`runner.py:main`). Broadcast-файл пишется атомарно. Это единственный «админ-канал» в коде; целевой дизайн запрещает broadcast (`architecture.md` §3.6, §9), поэтому механизм документируется здесь как фактический (решение — `roadmap.md` §4).
+Сигналы: первый Ctrl+C ставит флаг «доиграть раунд» (`runner.py:_sigint`), после раунда мир сохраняется (`runner.py:main`) и открывается интерактивная пауза (`runner.py:pause`): Enter — продолжать, `exit` — выйти, любой другой текст сохраняется как `world_state/admin/broadcast.json` на следующий раунд (`runner.py:save_broadcast`) и вставляется каждому агенту в user-сообщение (`runner.py:main`, `agents.py:LLMAgent`). Второй Ctrl+C — жёсткий выход: **недоигранный раунд не засчитывается** и повторится при resume (`runner.py:main`). Broadcast-файл пишется атомарно. Это единственный «админ-канал» в коде; целевой дизайн запрещает broadcast (`architecture.md` §3.6, §9), поэтому механизм документируется здесь как фактический (решение — `roadmap.md` §4).
 
 ### 3.6 deploy и run
 
 `deploy.py` читает `manifest.json` (15 файлов) и создаёт мир в `worlds/`: `python deploy.py <имя>` или следующий свободный `world_NNN` без имени, `--to` — явная папка. Копирование атомарное (`<dst>.tmp` → переименование); отсутствующий файл — `skip`, ноль скопированных — ошибка, существующая пустая папка принимается, файл-цель и запуск поверх корня отвергаются. `setup.json` в манифесте, поэтому машинный снимок уезжает в каждый мир; при запуске его перекрывает живой конфиг хоста (см. ниже).
 
-`run.py` запускает **только текущий каталог**: он не принимает имени мира и не ищет «последний» — `cd worlds/<имя> && python run.py` или `python run.py` прямо в корне репозитория. Корень — допустимый мир: его `state/` и `fs/` перечислены в `.gitignore`, поэтому прогон на месте не пачкает коммит. Проверяется только наличие `cfg.json` и `scripts/runner.py`; чужой каталог отвергается. Машинный конфиг берётся из `setup.json` рядом с `run.py` (в мире — скопированный) и из env; перед стартом проверяется `/health`. Затем `fs/`/`state/`, `docker compose up -d`, запуск `scripts/runner.py` тем же интерпретатором с cwd мира. На время прогона ставится `state/run.lock` — второй `run.py` в том же мире отказывается.
+`run.py` запускает **только текущий каталог**: он не принимает имени мира и не ищет «последний» — `cd worlds/<имя> && python run.py` или `python run.py` прямо в корне репозитория. Корень — допустимый мир: его `world_state/` перечислен в `.gitignore`, поэтому прогон на месте не пачкает коммит. Проверяется только наличие `cfg.json` и `scripts/runner.py`; чужой каталог отвергается. Машинный конфиг берётся из `setup.json` рядом с `run.py` (в мире — скопированный) и из env; перед стартом проверяется `/health`. Затем создаётся `world_state/fs`, `docker compose up -d`, запуск `scripts/runner.py` тем же интерпретатором с cwd мира. На время прогона ставится `world_state/run.lock` — второй `run.py` в том же мире отказывается.
 
 ### 3.7 Контейнер
 
-`docker-compose.yml:1-8`: сервис `agent-env`, образ `${CONTAINER_IMAGE:-ubuntu:22.04}`, имя `${CONTAINER_NAME:-agent-env}`, `command: ["sleep", "infinity"]`, `working_dir: /root`, bind-mount `./fs:/root`. Харденинга нет: ни `cap_drop`, ни `no-new-privileges`, ни `read_only`, агент работает root'ом, и его файлы на хосте получают root-владельца (`docker-compose.yml:1-8`). `run.py` не делает `docker compose down` — контейнер остаётся после выхода (`run.py:main`).
+`docker-compose.yml:1-8`: сервис `agent-env`, образ `${CONTAINER_IMAGE:-ubuntu:22.04}`, имя `${CONTAINER_NAME:-agent-env}`, `command: ["sleep", "infinity"]`, `working_dir: /root`, bind-mount `./world_state/fs:/root`. Харденинга нет: ни `cap_drop`, ни `no-new-privileges`, ни `read_only`, агент работает root'ом, и его файлы на хосте получают root-владельца (`docker-compose.yml:1-8`). `run.py` не делает `docker compose down` — контейнер остаётся после выхода (`run.py:main`).
 
 ## 4. Конфигурация
 
@@ -255,8 +256,8 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 | B13: `n=0` делил на ноль | пустой раунд — валидный no-op (`round.py:run_round`), пустой мир завершает прогон штатно (`runner.py:main`) |
 | B14: битый `world.json`/`broadcast.json` убивал прогон трейсбеком | `world.json` — понятная ошибка и просьба починить/удалить; битый broadcast игнорируется с предупреждением (`runner.py:load_world`, `runner.py:load_broadcast`) |
 | B15: fallback-промпты маскировали сломанный деплой | промпты обязательны; при отсутствии — ошибка с подсказкой запускать через `deploy.py` (`runner.py:read_required`) |
-| B18: `run.py .` мог принять мастер-дерево за мир | это разрешено осознанно: корень — валидный мир, `state/` и `fs/` в `.gitignore` (`run.py:current_world`) |
-| B12: два `run.py` на одном мире гонялись | lock `state/run.lock` (`O_CREAT|O_EXCL`): второй запуск отказывается, lock снимается в `finally` (`run.py:acquire_lock`); после аварии lock удаляется вручную |
+| B18: `run.py .` мог принять мастер-дерево за мир | это разрешено осознанно: корень — валидный мир, `world_state/` в `.gitignore` (`run.py:current_world`) |
+| B12: два `run.py` на одном мире гонялись | lock `world_state/run.lock` (`O_CREAT|O_EXCL`): второй запуск отказывается, lock снимается в `finally` (`run.py:acquire_lock`); после аварии lock удаляется вручную |
 | утечка настроек: `pause_each_round`, `cfg.container`, `agent_type` | удалены; образ — из `setup.json.image` с дефолтом `ubuntu:22.04` (`run.py:main`) |
 
 ### 8.2 Оставшиеся баги
@@ -272,13 +273,13 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 
 * **Нет токенизатора** — лимит памяти в символах (`memory.py:CHAR_LIMIT`), кап bash в символах (`tools.py:execute_tool`), `remaining_context_tokens` отсутствует; точный endpoint llama-server не задействован.
 * **Нет per-round safety timeout 900 s** — только per-turn `TurnClock` (`core.py:TurnClock`).
-* **Нет харденинга контейнера** — агент root внутри, `./fs` на хосте получает root-владельца (`docker-compose.yml:1-8`).
+* **Нет харденинга контейнера** — агент root внутри, `world_state/fs` на хосте получает root-владельца (`docker-compose.yml:1-8`).
 * **Нет конфиг-валидации** — `deploy.py` не открывает `cfg.json`, проверка `TOTAL/N >= M` не реализована (эта проверка — [план], `architecture.md` §7).
 * **Промпты — заглушки**, genesis отсутствует; system message собирается из двух файлов и снимка памяти (`runner.py:main`, `agents.py:LLMAgent`).
 * **Три агента хардкодом** — спавна, архивации и пула имён нет; `world.agents` не меняется.
 * **Утечка thinking** гасится серверным флагом, но клиент не различает reasoning при подсчёте «токенов» (`llm.py:LLMClient`).
 * **Traceback упавшего агента не пишется** — только `type: msg` в `note` (`round.py:run_round`).
-* **Нет ротации логов** — `logs/setup.log` и `state/log.jsonl` растут без ограничения.
+* **Нет ротации логов** — `logs/setup.log` и `world_state/logs/log.jsonl` растут без ограничения.
 * **Нет учёта изменений среды** (`sha256` файлов раннера) — заменяется git'ом.
 
 ## 9. Окружение: Windows и текущая машина
@@ -339,12 +340,12 @@ python tests\test_runtime.py
 | `setup.json` | Машинный кеш, 28 ключей | нет (`.gitignore`) | пишется атомарно, копируется в миры (`manifest.json:7`) |
 | `venv/` | Python 3.12.0 | нет (`.gitignore`) | рантайму не нужен: pip-зависимостей нет |
 | `tests/.work/` | Рабочие папки тестов | нет (`.gitignore`) | создаётся прогоном; на снимке 2026-12-03 очищен |
-| `/state/`, `/fs/` (корень) | Артефакты прогона, когда сам корень репозитория работает миром | нет (`.gitignore`) | создаются `run.py` на месте |
-| `.refactor/` | Отчёты аудита и скрипт переноса ссылок | нет (untracked, локальный exclude) | временный материал рефакторинга; удаляется по завершении этапов A/B |
+| `/world_state/` (корень) | Всё состояние мира, когда корень репозитория работает миром: `world.json`, `logs/log.jsonl`, `agents/`, `admin/`, `fs/`, `run.lock` | нет (`.gitignore`) | создаётся `run.py` на месте |
+| `.refactor/` | Временные отчёты аудита | нет | удалены 2026-12-03 |
 
 В git: `run.py`, `deploy.py`, `manifest.json`, `cfg.json`, `docker-compose.yml`, `setup.py`, `scripts/`, `prompts/`, `tests/`, `docs/`; всё остальное из таблицы — машинное или сгенерированное.
 
-Исторические остатки: `.gitignore`-записи `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` удалены при чистке 2026-12-03; актуальны `worlds/`, `resources/`, `setup.json`, `logs/`, `venv/`, `tests/.work/`. Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
+Исторические остатки: `.gitignore`-записи `kv/`, `long.txt`, `Modelfile`, `llama.cpp/`, `models/` удалены при чистке 2026-12-03; актуальны `worlds/`, `world_state/`, `resources/`, `setup.json`, `logs/`, `venv/`, `tests/.work/`. Самые свежие `logs/report.txt` и `setup.json` — источник фактов о машине, их не нужно дублировать в документации.
 
 ## 12. Второй ПК
 
