@@ -2239,6 +2239,8 @@ def phase_context(cache: Cache, args) -> str:
 
     # A warm machine already has the context in setup.json: reuse it silently
     # when it still fits, and ask again only when it no longer does.
+    ctx_max = plan["ctx_max"]
+    ctx_safe = plan["ctx_safe"]
     cached_ctx = int(cache.get("ctx") or 0)
     if cached_ctx >= MIN_CTX:
         still_fits = (not plan["estimable"]
@@ -2595,8 +2597,8 @@ def phase_report(cache: Cache, args) -> str:
         print(text)
         lines.append(text)
 
-    rows = [(name, _PHASE_STATUS.get(name, "?")) for name in PHASE_ORDER
-            if name != "report"]
+    rows = [(name, RESULT_TEXT.get(_PHASE_STATUS.get(name, "?"), "?"))
+            for name in PHASE_ORDER if name != "report"]
     width = max(len(name) for name, _ in rows) + 2
     emit("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
     values = {
@@ -2610,12 +2612,11 @@ def phase_report(cache: Cache, args) -> str:
         "port": str(cache.get("port") or ""),
         "context": str(cache.get("ctx") or ""),
         "server": (f"pid {cache.get('server_pid')}" if cache.get("server_pid") else ""),
-        "smoke": cache.get("smoke_level") or "L0",
+        "smoke": "compose only",
     }
     for name, status in rows:
         emit(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
-    emit("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
-          "\n  fail - broken   skip - not checked: a dependency is not ready")
+
 
     free = gpu_free_mib()
     total = gpu_total_mib()
@@ -2747,7 +2748,7 @@ def main() -> int:
         if blockers:
             warn(f"{name} skipped: {', '.join(blockers)} must run first")
             _PHASE_STATUS[name] = "skip"
-            log("[skip ] " + name)
+            log(f"{name}: skipped")
             continue
         try:
             status = PHASES[name](cache, args)
@@ -2755,8 +2756,7 @@ def main() -> int:
             log(f"{name}: {type(exc).__name__}: {exc}", "ERROR")
             status = "fail"
         _PHASE_STATUS[name] = status
-        log(f"[{status:5s}] {name}")
-        print("   " + paint("result: " + RESULT_TEXT.get(status, status), "dim"))
+        log(f"{name}: {RESULT_TEXT.get(status, status)}")
         if status == "fail":
             failures += 1
         elif status == "todo":
