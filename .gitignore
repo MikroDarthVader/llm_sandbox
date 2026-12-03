@@ -18,3 +18,6 @@ llama.cpp/
 .test_tmp/
 .test_tmp_*/
 .tmp/
+# оставлены ошибочными смоуками через tempfile.mkdtemp: DACL не даёт их удалить
+.smoke_*/
+smoke_sqlite.db

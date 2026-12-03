@@ -29,6 +29,7 @@ import llm                       # noqa: E402
 import memory                    # noqa: E402
 import round as round_mod        # noqa: E402
 import runner                    # noqa: E402
+import social                    # noqa: E402
 import tools                     # noqa: E402
 
 # Work inside the repository, not %TEMP%: a mkdtemp directory's DACL only lists
@@ -452,9 +453,11 @@ tool_dir = workdir()
 clock = core.TurnClock(10.0)
 
 schema_names = {entry["function"]["name"] for entry in tools.TOOLS_SCHEMA}
-check("tools: schema advertises the four tools",
+check("tools: schema advertises the container, memory and chat tools",
       schema_names == {"run_bash", "memory_add", "memory_update",
-                       "memory_delete"}, schema_names)
+                       "memory_delete", "create_chat", "list_chats",
+                       "read_chat", "send_message", "search_messages",
+                       "leave_chat"}, schema_names)
 
 res = tools.execute_tool("memory_add", {"text": "via tool"}, clock,
                          "sandbox", 4, agent="Alice", state_dir=tool_dir)
@@ -864,6 +867,53 @@ check("agent: tool call logged", ("tool", "run_bash") in rec_log.events,
       rec_log.events)
 check("agent: final generation logged after the tool loop",
       rec_log.events[-1][0] == "gen", rec_log.events)
+
+
+# --- 9. Chat tools: schema, dispatch and the notification snapshot -------
+print("\n-- chat tools --")
+chat_names = {entry["function"]["name"] for entry in tools.TOOLS_SCHEMA}
+for wanted in social.TOOL_NAMES:
+    check(f"tools: schema advertises {wanted}", wanted in chat_names, sorted(chat_names))
+
+chat_state = workdir()
+chat_clock = core.TurnClock(20.0)
+roster = ["Alice", "Bob", "Carol"]
+created = tools.execute_tool("create_chat", {"participants": ["Bob"], "title": "chat"},
+                             chat_clock, "container", 1, agent="Alice",
+                             state_dir=str(chat_state), known_agents=roster)
+check("tools: create_chat routed to social", "chat_id" in created, created)
+sent = tools.execute_tool("send_message",
+                          {"chat_id": created["chat_id"], "content": "hello"},
+                          chat_clock, "container", 1, agent="Alice",
+                          state_dir=str(chat_state), known_agents=roster)
+check("tools: send_message routed to social", "msg_id" in sent, sent)
+listing = tools.execute_tool("list_chats", {}, chat_clock, "container", 1,
+                             agent="Bob", state_dir=str(chat_state),
+                             known_agents=roster)
+check("tools: list_chats sees the unread message",
+      listing["chats"][0]["unread"] == 1, listing)
+
+class _CapturingClient:
+    def __init__(self):
+        self.messages = None
+
+    def chat(self, messages, clock, **kwargs):
+        self.messages = messages
+        return "", _stats(tokens=1)
+
+
+capture = _CapturingClient()
+notified = agents.LLMAgent(core.AgentState("Bob"), capture, {"llm": {}},
+                           "SYSTEM", "TASK", "container",
+                           state_dir=str(chat_state),
+                           agent_names=["Alice", "Bob"])
+notified.take_turn(core.TurnClock(10.0), 1, _RecordingLog())
+system_text = capture.messages[0]["content"]
+check("agent: unread chats are in the system message",
+      "Unread chats:" in system_text and "DM from Alice" in system_text,
+      system_text[-160:])
+check("agent: the roster is kept for chat validation",
+      notified._agent_names == ["Alice", "Bob"], notified._agent_names)
 
 
 # --- summary -------------------------------------------------------------

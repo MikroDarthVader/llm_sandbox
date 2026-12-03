@@ -1,8 +1,69 @@
-"""Tool execution inside the sandbox container."""
+"""Tool schemas and execution: container tools plus host-side state tools.
+
+run_bash runs inside the container; memory and chat tools act on host state
+and never enter the container.
+"""
 from __future__ import annotations
 
 import os
 import subprocess
+
+CHAT_TOOLS_SCHEMA = [
+    {"type": "function", "function": {
+        "name": "create_chat",
+        "description": "Start a chat with other agents. You are added "
+                       "automatically. A chat with exactly the same participants "
+                       "returns a warning and its id instead; force=true creates "
+                       "a duplicate anyway.",
+        "parameters": {"type": "object", "properties": {
+            "participants": {"type": "array", "items": {"type": "string"},
+                             "description": "agent names, without your own"},
+            "title": {"type": "string"},
+            "force": {"type": "boolean", "description": "allow a duplicate"}},
+            "required": ["participants", "title"]}}},
+    {"type": "function", "function": {
+        "name": "list_chats",
+        "description": "List your chats with unread counts and totals.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "read_chat",
+        "description": "Read new messages of a chat after a given message id. "
+                       "Reading marks them as read. A range over the read limit "
+                       "is an error: narrow it.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"},
+            "after_msg_id": {"type": "integer",
+                             "description": "start after this message id"},
+            "limit": {"type": "integer", "description": "default 20"}},
+            "required": ["chat_id"]}}},
+    {"type": "function", "function": {
+        "name": "send_message",
+        "description": "Send a message to a chat. Content is limited to 2000 "
+                       "tokens. reply_to points at an earlier message id.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"},
+            "content": {"type": "string"},
+            "reply_to": {"type": "integer"}},
+            "required": ["chat_id", "content"]}}},
+    {"type": "function", "function": {
+        "name": "search_messages",
+        "description": "Search message text across your chats. Returns previews. "
+                       "Narrow with chat_id / from_agent, not by reading "
+                       "everything.",
+        "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string", "description": "literal substring"},
+            "chat_id": {"type": "string"},
+            "from_agent": {"type": "string"},
+            "limit": {"type": "integer", "description": "default 20"}},
+            "required": ["pattern"]}}},
+    {"type": "function", "function": {
+        "name": "leave_chat",
+        "description": "Leave a chat: you stop seeing its messages, other "
+                       "participants keep it.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"}},
+            "required": ["chat_id"]}}},
+]
 
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
@@ -34,16 +95,23 @@ TOOLS_SCHEMA = [
         "parameters": {"type": "object",
                        "properties": {"id": {"type": "integer"}},
                        "required": ["id"]}}}
-]
+] + CHAT_TOOLS_SCHEMA
 
 
 def execute_tool(name, args, clock, container, round_n,
-                 agent="", state_dir="state", hard_cap=8000):
+                 agent="", state_dir="state", hard_cap=8000, known_agents=None):
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
     if name.startswith("memory_"):
         import memory
         res = memory.apply(state_dir, agent, name, args)
+        res["_meta"] = meta
+        return res
+    if name in ("create_chat", "list_chats", "read_chat", "send_message",
+                "search_messages", "leave_chat"):
+        import social
+        res = social.apply(state_dir, agent, name, args, round_n=round_n,
+                           known_agents=known_agents)
         res["_meta"] = meta
         return res
     if name != "run_bash":

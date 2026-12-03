@@ -215,7 +215,9 @@ def main():
             else "Write a 5-10 line plan for an RC circuit simulator in Python.")
     import os
     container = os.environ.get("CONTAINER_NAME", "")
-    agents = [LLMAgent(s, client, cfg, system, task, container) for s in world.agents]
+    agent_names = [s.name for s in world.agents]
+    agents = [LLMAgent(s, client, cfg, system, task, container,
+                       agent_names=agent_names) for s in world.agents]
 
     signal.signal(signal.SIGINT, _sigint)
     reports = []

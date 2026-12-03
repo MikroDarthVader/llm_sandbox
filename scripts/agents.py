@@ -21,7 +21,8 @@ class Agent(Protocol):
 class LLMAgent:
     """Tool loop: generate -> execute tool calls -> append results -> repeat."""
 
-    def __init__(self, state, client, cfg, system_prompt, task, container, state_dir="state"):
+    def __init__(self, state, client, cfg, system_prompt, task, container,
+                 state_dir="state", agent_names=None):
         self.name = state.name
         self.behavior = "llm"
         self._client = client
@@ -30,6 +31,7 @@ class LLMAgent:
         self._task = task
         self._container = container
         self._state_dir = state_dir
+        self._agent_names = list(agent_names) if agent_names is not None else None
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
         import json
@@ -37,14 +39,19 @@ class LLMAgent:
 
         llm_cfg = self._cfg["llm"]
         import memory
+        import social
         snapshot = memory.render(memory.load(self._state_dir, self.name))
+        notifications = social.render_notifications(self._state_dir, self.name)
         bc = getattr(self, "broadcast", "")
         user = f"Your name: {self.name}. Round {round_n}."
         if bc:
             user += f"\nMessage from the user: {bc}"
         user += f"\nTask: {self._task}"
+        system_content = self._system + "\n\n" + snapshot
+        if notifications:
+            system_content += "\n\n" + notifications
         messages = [
-            {"role": "system", "content": self._system + "\n\n" + snapshot},
+            {"role": "system", "content": system_content},
             {"role": "user", "content": user},
         ]
         actions = 0
@@ -78,7 +85,8 @@ class LLMAgent:
                         args = {}
                     res = execute_tool(tc["function"]["name"], args, clock,
                                        self._container, round_n,
-                                       agent=self.name, state_dir=self._state_dir)
+                                       agent=self.name, state_dir=self._state_dir,
+                                       known_agents=self._agent_names)
                     actions += 1
                     log.tool(self.name, tc["function"]["name"], args, res)
                     messages.append({"role": "tool", "tool_call_id": tc["id"],
