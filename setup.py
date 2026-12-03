@@ -175,9 +175,9 @@ def ask(prompt: str, default: str | None = None, *, hint: str = "",
         print("  " + paint(row, "dim"))
     if default is not None:
         shown = f"{default_note} ({default})" if default_note else default
-        print("  " + paint(f"Enter - {shown}", "dim"))
+        print("  " + paint(f"default - {shown}", "dim"))
     else:
-        print("  " + paint("Enter - nothing, an answer is required", "dim"))
+        print("  " + paint("default - none, an answer is required", "dim"))
     for _ in range(_ASK_TRIES):
         try:
             answer = input(paint("> ", "cyan")).strip()
@@ -2055,8 +2055,12 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
 def _ctx_span(plan: dict) -> str:
     """'5k-36k VRAM' - the range and what limits it."""
     lo, hi = plan["ctx_safe"] // 1024, plan["ctx_max"] // 1024
-    span = f"{lo}k-{hi}k" if lo and lo < hi else f"{hi}k"
-    return f"{span} {plan['limited_by']}"
+    hi_lim = plan["limited_by"]
+    if not lo or lo >= hi:
+        return f"{hi}k ({hi_lim})"
+    if hi_lim == "VRAM":
+        return f"{lo}k-{hi}k (VRAM)"
+    return f"{lo}k (VRAM) - {hi}k (model)"
 
 
 def _fit_verdict(size_mib: int, meta: dict) -> str:
@@ -2270,7 +2274,8 @@ def phase_context(cache: Cache, args) -> str:
     answer = ask("Context length in tokens", str(default),
                  hint=f"presets  {listing}\n"
                       "number 1-N - a preset above\n"
-                      "tokens or 20k - your own value, rounded down to 1024",
+                      "tokens - your own value, rounded down to 1024 "
+                      "(for example 4096, 16384, 20k)",
                  default_note=f"the middle of the fitting range "
                                f"({span}, limited by {plan['limited_by']})")
     if answer.strip().isdigit() and 1 <= int(answer) <= len(presets):
@@ -2569,14 +2574,9 @@ def phase_server(cache: Cache, args) -> str:
 
     tools_ok, tool_detail = probe_tools(port)
     if not tools_ok:
-        warn(f"P2 tools: the model did not call a tool ({tool_detail}) - agents "
-             "will be text-only")
-        answer = ask_choice(
-            "Continue with a text-only model?", "y", ("y", "n"),
-            hint="y - agents will not be able to call tools (no bash, no memory)\n"
-                 "n - stop and pick another model")
-        if answer != "y":
-            return "fail"
+        warn("check P2 (tool calls) failed: the model did not call the test "
+             "function. This does not change the environment - it is information: "
+             "inside a world such an agent could not use run_bash or memory")
     else:
         log(f"P2 tools: ok ({tool_detail})")
 
