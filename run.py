@@ -54,6 +54,21 @@ def load_json(path: Path, what: str) -> dict:
         sys.exit(f"error: {what} unreadable: {path}: {exc}")
 
 
+def acquire_lock(world: Path) -> Path:
+    """One writer per world: a second run.py must not race world.json/logs."""
+    state = world / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    lock = state / "run.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        sys.exit(f"error: world {world.name!r} is already running (lock: {lock}); "
+                 "if no run is active, delete the lock file")
+    os.write(fd, str(os.getpid()).encode("ascii"))
+    os.close(fd)
+    return lock
+
+
 def machine_config() -> dict:
     """setup.json at the repository root; missing or broken is not fatal here."""
     path = ROOT / "setup.json"
@@ -95,6 +110,7 @@ def main():
 
     (target / "fs").mkdir(exist_ok=True)
     (target / "state").mkdir(exist_ok=True)
+    lock = acquire_lock(target)
     env = os.environ.copy()
     env["CONTAINER_NAME"] = f"sbx-{target.name}"
     env["CONTAINER_IMAGE"] = image
@@ -102,17 +118,20 @@ def main():
     if port:
         env["LLM_SANDBOX_LLM_PORT"] = str(port)
     try:
-        subprocess.run([docker, "compose", "-f", "docker-compose.yml", "up", "-d"],
-                       cwd=target, env=env, check=True)
-    except FileNotFoundError:
-        sys.exit(f"error: docker binary not found: {docker} - run 'python setup.py'")
-    except subprocess.CalledProcessError as exc:
-        sys.exit(f"error: 'docker compose up' failed (exit {exc.returncode}) - "
-                 "is Docker Desktop running?")
-    print(f"[run] {target.name} container={env['CONTAINER_NAME']} docker={docker} "
-          f"server=127.0.0.1:{port or '?'}", flush=True)
-    sys.exit(subprocess.run([sys.executable, str(runner)], cwd=target,
-                            env=env).returncode)
+        try:
+            subprocess.run([docker, "compose", "-f", "docker-compose.yml", "up", "-d"],
+                           cwd=target, env=env, check=True)
+        except FileNotFoundError:
+            sys.exit(f"error: docker binary not found: {docker} - run 'python setup.py'")
+        except subprocess.CalledProcessError as exc:
+            sys.exit(f"error: 'docker compose up' failed (exit {exc.returncode}) - "
+                     "is Docker Desktop running?")
+        print(f"[run] {target.name} container={env['CONTAINER_NAME']} docker={docker} "
+              f"server=127.0.0.1:{port or '?'}", flush=True)
+        sys.exit(subprocess.run([sys.executable, str(runner)], cwd=target,
+                                env=env).returncode)
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@
 | LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry (`scripts/llm.py:LLMClient`, `scripts/agents.py:LLMAgent`) | Genesis и целевой system message; `prompts/genesis.md` нет (в манифест не входит) |
 | 4 тулзы: `run_bash`, `memory_add/update/delete` (`scripts/tools.py:TOOLS_SCHEMA`) | Токенизатор: лимиты в символах, не в токенах |
 | Память агента на хосте, 1600 символов, атомарная запись (`scripts/memory.py:CHAR_LIMIT`) | Per-round safety timeout, харденинг контейнера |
-| Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Два `run.py` на одном мире не защищены от гонки (lock — [план]) |
+| Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Харденинг контейнера, per-round safety timeout, токенизатор |
 | deploy → `worlds/<имя>`, `run.py` по имени/`cwd`, машинный конфиг из корня (`deploy.py:next_world`, `run.py:main`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
 
 ## 2. Структура
@@ -256,13 +256,13 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 | B14: битый `world.json`/`broadcast.json` убивал прогон трейсбеком | `world.json` — понятная ошибка и просьба починить/удалить; битый broadcast игнорируется с предупреждением (`runner.py:load_world`, `runner.py:load_broadcast`) |
 | B15: fallback-промпты маскировали сломанный деплой | промпты обязательны; при отсутствии — ошибка с подсказкой запускать через `deploy.py` (`runner.py:read_required`) |
 | B18: `run.py .` мог принять мастер-дерево за мир | запуск корня проекта запрещён отдельной ошибкой (`run.py:main`) |
+| B12: два `run.py` на одном мире гонялись | lock `state/run.lock` (`O_CREAT|O_EXCL`): второй запуск отказывается, lock снимается в `finally` (`run.py:acquire_lock`); после аварии lock удаляется вручную |
 | утечка настроек: `pause_each_round`, `cfg.container`, `agent_type` | удалены; образ — из `setup.json.image` с дефолтом `ubuntu:22.04` (`run.py:main`) |
 
 ### 8.2 Оставшиеся баги
 
 | # | Уровень | Дефект | Улика |
 |---|---|---|---|
-| B12 | P1 | Два `run.py` на одном мире гоняются: общий `world.json`, `log.jsonl`, `state/agents/*`, один контейнер; лока нет | `runner.py:Logger`, `run.py:main` |
 | B4 | P2 (решение) | Админ-broadcast противоречит дизайну («нет broadcast») и не имеет конфига/теста | `runner.py:load_broadcast`, `agents.py:LLMAgent`; решение — `roadmap.md` §4 |
 | B16 | P2 | «Токены» в логе — счётчики SSE-чанков, не токены | `llm.py:LLMClient`; лог `runner.py:Logger` |
 | B17 | P2 | `finish_reason == "length"` игнорируется: обрезанный ответ без тулколов завершает ход как `done` | `llm.py:LLMClient`, `agents.py:LLMAgent` |

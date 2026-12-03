@@ -207,6 +207,19 @@ with mock.patch.object(run_mod, "ROOT", repo), \
             crashed = True
         check("run: bare repo root asks for a world name", crashed)
 
+# --- one writer per world ------------------------------------------------
+lock_world = temp_dir()
+lock = run_mod.acquire_lock(lock_world)
+check("lock: first run acquires it", lock.is_file(), lock)
+try:
+    run_mod.acquire_lock(lock_world)
+    blocked = False
+except SystemExit:
+    blocked = True
+check("lock: second run is refused", blocked)
+lock.unlink()
+check("lock: release allows a new run", run_mod.acquire_lock(lock_world).is_file())
+
 print()
 if failures:
     print(f"FAILED: {len(failures)} -> {failures}")
