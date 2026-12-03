@@ -5,7 +5,7 @@ Usage:
     python deploy.py my_world     # worlds/my_world
     python deploy.py --to path    # explicit directory (inside or outside the repo)
 
-Only copies files: the container and the runner are started by run.py.
+Only copies files. Run the world from inside it: `cd <world> && python run.py`.
 """
 import argparse
 import json
@@ -37,8 +37,7 @@ def next_world() -> Path:
 
 
 def launch_hint(target: Path) -> str:
-    if target.parent == WORLDS:
-        return target.name
+    """A path that works after `cd` from the repository root (or an absolute one)."""
     try:
         return str(target.relative_to(ROOT))
     except ValueError:
@@ -91,7 +90,7 @@ def main() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     print(f"deployed {copied}/{len(items)} -> {dst}")
-    print(f"launch: python run.py {launch_hint(dst)}")
+    print(f"launch: cd \"{launch_hint(dst)}\" && python run.py")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 | 4 тулзы: `run_bash`, `memory_add/update/delete` (`scripts/tools.py:TOOLS_SCHEMA`) | Токенизатор: лимиты в символах, не в токенах |
 | Память агента на хосте, 1600 символов, атомарная запись (`scripts/memory.py:CHAR_LIMIT`) | Per-round safety timeout, харденинг контейнера |
 | Персистентность мира: `state/world.json` + resume; преflight llama-server (`scripts/runner.py:load_world`) | Харденинг контейнера, per-round safety timeout, токенизатор |
-| deploy → `worlds/<имя>`, `run.py` по имени/`cwd`, машинный конфиг из корня (`deploy.py:next_world`, `run.py:main`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
+| deploy → `worlds/<имя>`, `run.py` запускает **текущий каталог** (`cd <world> && python run.py`), машинный конфиг из корня/копии (`deploy.py:next_world`, `run.py:current_world`) | Целевой социальный API: 4 тулзы из 21 сигнатуры (`tools.py:TOOLS_SCHEMA`; цель — `architecture.md` §4) |
 
 ## 2. Структура
 
@@ -83,7 +83,7 @@ llm_sandbox/
 
 `deploy.py` читает `manifest.json` (15 файлов) и создаёт мир в `worlds/`: `python deploy.py <имя>` или следующий свободный `world_NNN` без имени, `--to` — явная папка. Копирование атомарное (`<dst>.tmp` → переименование); отсутствующий файл — `skip`, ноль скопированных — ошибка, существующая пустая папка принимается, файл-цель и запуск поверх корня отвергаются. `setup.json` в манифесте, поэтому машинный снимок уезжает в каждый мир; при запуске его перекрывает живой конфиг хоста (см. ниже).
 
-`run.py` находит мир так: явный аргумент — `cwd` → `ROOT/arg` → `ROOT/worlds/arg`; без аргумента — текущий каталог, если он похож на мир (`cfg.json` + `scripts/runner.py`), иначе перечисляет доступные миры и требует имя (`run.py:resolve`). Проверяет `scripts/runner.py`, `cfg.json`, `docker-compose.yml`; читает корневой `setup.json` (docker-путь, образ, порт) и падает с внятной ошибкой, если `/health` не отвечает. Затем создаёт `fs/`/`state/`, делает `docker compose up -d` и запускает `scripts/runner.py` тем же интерпретатором с cwd мира. Запуск мастер-дерева как мира запрещён отдельной ошибкой.
+`run.py` запускает **только текущий каталог**: он не принимает имени мира и не ищет «последний» — `cd worlds/<имя> && python run.py`. Проверяет, что в каталоге есть `cfg.json` и `scripts/runner.py`; запуск корня проекта запрещён отдельной ошибкой. Машинный конфиг берётся из `setup.json` рядом с `run.py` (в мире — скопированный) и из env; перед стартом проверяется `/health`. Затем `fs/`/`state/`, `docker compose up -d`, запуск `scripts/runner.py` тем же интерпретатором с cwd мира. На время прогона ставится `state/run.lock` — второй `run.py` в том же мире отказывается.
 
 ### 3.7 Контейнер
 
@@ -248,7 +248,7 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 | B5: `StubAgent` и его конфиг мертвы | удалены; `AgentState` больше не содержит `behavior`, старый `world.json` читается с игнорированием лишних ключей (`runner.py:_agent_state`); протокол `Agent` остался для тестов |
 | B6: манифест ссылался на отсутствующий `genesis.md` | строка удалена, деплой копирует 15/15 файлов (`manifest.json`) |
 | B7: `deploy.py --to` падал на существующей пустой папке | пустая папка принимается, файл-цель отвергается, подсказка запуска верна и для внешней папки (`deploy.py:main`) |
-| B8: `run.py` видел только `checkpoint_<число>` | миры называются свободно: `python deploy.py <имя>` → `worlds/<имя>`; `run.py <имя>` или запуск из каталога мира; без аргумента из корня — список доступных миров (`deploy.py:next_world`, `run.py:resolve`) |
+| B8: `run.py` видел только `checkpoint_<число>` | быстрый изолированный прогон — `python deploy.py` (без имени) → `worlds/world_NNN`; именованный — `deploy.py <имя>`; запуск — `cd <мир> && python run.py` без аргументов (`deploy.py:next_world`, `run.py:current_world`) |
 | B9: обрыв рвал ход без retry, рукопожатие не резалось таймером | один retry в `LLMAgent`, `clock.clamp` на рукопожатие, сетевые ошибки оборачиваются (`agents.py:LLMAgent`, `llm.py:LLMClient`) |
 | B10: аргументы тулзов не валидировались | пустая команда, не-объект аргументов, мусорный `max_output_chars` и ошибки docker возвращаются как `{error}` (`tools.py:execute_tool`); исключение тулзы не рвёт ход (`agents.py:LLMAgent`) |
 | B11: запись памяти не атомарна | `.tmp` + `os.replace` (`memory.py:save`); битый JSON по-прежнему фатален (осталось) |

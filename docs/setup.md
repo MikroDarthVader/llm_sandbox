@@ -204,7 +204,7 @@ python → docker → llama → model → port → context → server → smoke 
 **Итоговый отчёт** (`phase_report`, `setup.py:phase_report`): таблица `component | state | value`
 (слова-статусы), блок VRAM «свободно/всего, занято» (список процессов-держателей печатает фаза
 `model` через `show_vram`), URL/PID сервера и команда остановки, блок `next:` с
-`python deploy.py <name>` и `python run.py <name>`, число предупреждений. `logs/report.txt` пишется всегда, включая `--check`.
+`python deploy.py <name>` и `cd <world> && python run.py`, число предупреждений. `logs/report.txt` пишется всегда, включая `--check`.
 «Что изменилось» читается по словам `configured` и значениям таблицы; отдельного блока «что
 осталось» нет — вместо него число предупреждений, а «что дальше» — блок `next:`. Строка smoke
 показывает `compose only` только если фаза действительно отработала; строка server показывает

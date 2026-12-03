@@ -2628,8 +2628,8 @@ def phase_report(cache: Cache, args) -> str:
         emit(f"\n  server: http://127.0.0.1:{port} (pid {server_pid})")
         emit(f"  stop: taskkill /PID {server_pid} /T /F")
     emit("\n  next:")
-    emit("    python deploy.py <name>       # snapshot the environment into worlds/")
-    emit("    python run.py <name>         # one run in that world")
+    emit("    python deploy.py [name]        # snapshot the environment into worlds/")
+    emit("    cd worlds/<name> && python run.py   # one run in that world")
     if _WARNINGS:
         emit(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
     try:

@@ -1,17 +1,17 @@
-"""Launch a world: docker compose up + scripts/runner.py in the world directory.
+"""Run the simulation in the current environment (cwd).
 
 Usage:
-    python run.py                 # from inside a world directory (cwd)
-    python run.py my_world        # worlds/my_world
-    python run.py path/to/world   # explicit path
+    cd <world> && python run.py
 
-Machine facts (docker binary, image, llama-server port) are owned by setup.json at
-the repository root; the world's cfg.json only supplies project parameters. The
-world may carry a copied setup.json (deploy does that by design), but the host's
-live config wins, so a world moved to another machine does not silently talk to
-a dead server.
+run.py does not choose or accept a world: deploy.py creates an isolated copy,
+you enter it and run it there. No arguments means exactly one thing - the
+directory you are standing in.
+
+Machine facts (docker binary, image, llama-server port) come from setup.json at
+the repository root when run.py is executed from the source tree; inside a copied
+world the copied setup.json is used, and /health is checked before anything
+starts, so a stale machine snapshot fails loudly instead of silently.
 """
-import argparse
 import json
 import os
 import subprocess
@@ -23,28 +23,18 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from llm import server_ok  # noqa: E402  (stdlib-only helper, safe before the venv)
 
 DEFAULT_IMAGE = "ubuntu:22.04"
-WORLDS = ROOT / "worlds"
 
 
-def looks_like_world(path: Path) -> bool:
-    return (path / "cfg.json").is_file() and (path / "scripts" / "runner.py").is_file()
-
-
-def resolve(arg: str | None) -> Path:
-    if arg:
-        for candidate in (Path(arg), ROOT / arg, WORLDS / arg):
-            if candidate.is_dir() and looks_like_world(candidate):
-                return candidate.resolve()
-        sys.exit(f"error: world not found: {arg} (looked in cwd, {ROOT} and {WORLDS})")
-    cwd = Path.cwd()
-    if looks_like_world(cwd):
-        return cwd.resolve()
-    if WORLDS.is_dir():
-        names = sorted(path.name for path in WORLDS.iterdir() if path.is_dir())
-        if names:
-            sys.exit("error: specify a world: python run.py <name> "
-                     f"(available: {', '.join(names[:10])})")
-    sys.exit("error: no worlds - run 'python deploy.py' first")
+def current_world() -> Path:
+    """The world is the current directory; no searching, no 'latest' guessing."""
+    cwd = Path.cwd().resolve()
+    if not (cwd / "cfg.json").is_file() or not (cwd / "scripts" / "runner.py").is_file():
+        sys.exit(f"error: {cwd} is not a world (no cfg.json + scripts/runner.py) - "
+                 "run 'python deploy.py', then 'cd <world> && python run.py'")
+    if cwd == ROOT and (ROOT / "setup.py").is_file():
+        sys.exit("error: this is the source tree, not a deployed world - "
+                 "run 'python deploy.py' first")
+    return cwd
 
 
 def load_json(path: Path, what: str) -> dict:
@@ -69,9 +59,11 @@ def acquire_lock(world: Path) -> Path:
     return lock
 
 
-def machine_config() -> dict:
-    """setup.json at the repository root; missing or broken is not fatal here."""
+def machine_config(world: Path) -> dict:
+    """setup.json next to run.py in the source tree, or the copied one in a world."""
     path = ROOT / "setup.json"
+    if not path.is_file():
+        path = world / "setup.json"
     if not path.is_file():
         return {}
     try:
@@ -81,24 +73,17 @@ def machine_config() -> dict:
         return {}
 
 
-def main():
-    parser = argparse.ArgumentParser(description="run one world")
-    parser.add_argument("world", nargs="?")
-    args = parser.parse_args()
-    target = resolve(args.world)
-    # Inside a copied world run.py lives in the world directory itself: that is
-    # the normal `cd worlds/<name> && python run.py` mode. The bare source tree
-    # (it has setup.py) must be deployed first.
-    if target == ROOT and (ROOT / "setup.py").is_file():
-        sys.exit("error: this is the source tree, not a world - "
-                 "run 'python deploy.py' first")
+def main() -> int:
+    if len(sys.argv) > 1:
+        sys.exit("error: run.py takes no arguments - cd into a world and run it there")
+    target = current_world()
     runner = target / "scripts" / "runner.py"
     for path in (runner, target / "cfg.json", target / "docker-compose.yml"):
         if not path.is_file():
             sys.exit(f"error: missing {path}")
     cfg = load_json(target / "cfg.json", "cfg.json")
 
-    machine = machine_config()
+    machine = machine_config(target)
     docker = os.environ.get("LLM_SANDBOX_DOCKER") or str(machine.get("docker") or "docker")
     image = str(machine.get("image") or DEFAULT_IMAGE)
     env_port = os.environ.get("LLM_SANDBOX_LLM_PORT", "")
@@ -128,11 +113,11 @@ def main():
                      "is Docker Desktop running?")
         print(f"[run] {target.name} container={env['CONTAINER_NAME']} docker={docker} "
               f"server=127.0.0.1:{port or '?'}", flush=True)
-        sys.exit(subprocess.run([sys.executable, str(runner)], cwd=target,
-                                env=env).returncode)
+        return subprocess.run([sys.executable, str(runner)], cwd=target,
+                              env=env).returncode
     finally:
         lock.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

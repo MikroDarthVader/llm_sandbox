@@ -175,7 +175,7 @@ with mock.patch("agents.time.sleep"):
 check("agent: one retry then done",
       flaky.calls == 2 and result.ended_by == "done", (flaky.calls, result.ended_by))
 
-# --- worlds: deploy naming and run resolution ---------------------------
+# --- worlds: deploy naming and cwd-only run -----------------------------
 repo = temp_dir()
 (repo / "worlds" / "world_003").mkdir(parents=True)
 with mock.patch.object(deploy, "ROOT", repo), \
@@ -183,8 +183,10 @@ with mock.patch.object(deploy, "ROOT", repo), \
     candidate = deploy.next_world()
     check("deploy: next world name skips used numbers",
           candidate.name == "world_004", candidate.name)
-    check("deploy: launch hint uses the world name",
-          deploy.launch_hint(repo / "worlds" / "my_world") == "my_world")
+    check("deploy: launch hint is relative to the repo",
+          deploy.launch_hint(repo / "worlds" / "my_world")
+          == str(Path("worlds") / "my_world"),
+          deploy.launch_hint(repo / "worlds" / "my_world"))
     external = temp_dir() / "elsewhere"
     check("deploy: external target keeps the path",
           deploy.launch_hint(external) == str(external), deploy.launch_hint(external))
@@ -193,19 +195,32 @@ world_dir = repo / "worlds" / "alpha"
 (world_dir / "scripts").mkdir(parents=True)
 (world_dir / "cfg.json").write_text("{}", encoding="utf-8")
 (world_dir / "scripts" / "runner.py").write_text("# runner", encoding="utf-8")
-with mock.patch.object(run_mod, "ROOT", repo), \
-        mock.patch.object(run_mod, "WORLDS", repo / "worlds"):
-    check("run: world is found by name", run_mod.resolve("alpha") == world_dir.resolve())
+with mock.patch.object(run_mod, "ROOT", repo):
     with chdir(world_dir):
-        check("run: no argument means the current world",
-              run_mod.resolve(None) == world_dir.resolve())
-    with chdir(repo):
+        check("run: the current directory is the world",
+              run_mod.current_world() == world_dir.resolve())
+    plain = temp_dir()
+    with chdir(plain):
         try:
-            run_mod.resolve(None)
+            run_mod.current_world()
             crashed = False
         except SystemExit:
             crashed = True
-        check("run: bare repo root asks for a world name", crashed)
+        check("run: a non-world directory is refused", crashed)
+    with chdir(repo):
+        try:
+            run_mod.current_world()
+            crashed = False
+        except SystemExit:
+            crashed = True
+        check("run: a bare repo root is refused", crashed)
+    with mock.patch.object(sys, "argv", ["run.py", "alpha"]):
+        try:
+            run_mod.main()
+            took_argument = False
+        except SystemExit:
+            took_argument = True
+        check("run: arguments are refused", took_argument)
 
 # --- one writer per world ------------------------------------------------
 lock_world = temp_dir()
