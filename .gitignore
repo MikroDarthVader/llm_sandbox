@@ -12,6 +12,7 @@ setup.json.tmp
 models/
 logs/
 venv/
+resources/
 llama.cpp/
 .test_tmp/
 .test_tmp_*/
