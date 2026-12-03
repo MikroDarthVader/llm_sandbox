@@ -1460,6 +1460,7 @@ def start_docker_desktop(cache: Cache, args) -> bool:
 
 def phase_docker(cache: Cache, args) -> str:
     status = "ok"
+    was_known = bool(cache.get("docker"))
     docker = cache.get("docker")
     if not (docker and Path(docker).exists() and Path(docker).suffix.lower() == ".exe"):
         if docker:
@@ -1477,8 +1478,9 @@ def phase_docker(cache: Cache, args) -> str:
                 return "fail"
         cache.set("docker", found)
         docker = found
-        # --check only discovered the path; nothing was repaired, so it is not "fixed"
-        status = "ok" if args.check else "fixed"
+        # Installing is a real change; merely finding an existing path is not.
+        if not was_known:
+            status = "fixed"
         log(f"docker: {docker}")
 
     state, detail = docker_state(docker)
@@ -2013,7 +2015,7 @@ def phase_model(cache: Cache, args) -> str:
         record = model_record(path)
         log(f"model: {path.name} ({record['size_mib']} MiB)")
         _store_model(cache, record)
-        return "fixed"
+        return "ok"
 
     return _model_from_hf(cache, args, raw)
 
@@ -2600,7 +2602,8 @@ def phase_report(cache: Cache, args) -> str:
     rows = [(name, RESULT_TEXT.get(_PHASE_STATUS.get(name, "?"), "?"))
             for name in PHASE_ORDER if name != "report"]
     width = max(len(name) for name, _ in rows) + 2
-    emit("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
+    emit("\n  what the environment looks like")
+    emit("  " + "component".ljust(width) + "state".ljust(14) + "value")
     values = {
         "python": ("system python (venv unusable)" if cache.get("venv_unusable")
                    else "venv" if cache.get("venv") else (cache.get("python") or "")),
@@ -2615,7 +2618,7 @@ def phase_report(cache: Cache, args) -> str:
         "smoke": "compose only",
     }
     for name, status in rows:
-        emit(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
+        emit(f"  {name.ljust(width)}{status.ljust(14)}{values.get(name, '')}")
 
 
     free = gpu_free_mib()
@@ -2659,7 +2662,7 @@ PHASE_ORDER = ["python", "docker", "llama", "model", "port", "context", "server"
                "smoke", "report"]
 # A phase does not run when its dependency is not ready: otherwise one broken
 # component produces a cascade of "failures" and hides the real cause.
-RESULT_TEXT = {"ok": "works", "fixed": "repaired", "todo": "will ask on a run",
+RESULT_TEXT = {"ok": "works", "fixed": "configured", "todo": "will ask on a run",
                "fail": "failed", "skip": "skipped"}
 
 BLOCKED_BY = {

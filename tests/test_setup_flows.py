@@ -131,7 +131,7 @@ with mock.patch.object(setup, "local_models", return_value=[]), \
         mock.patch.object(setup, "_MODEL_REQUEST", ""), \
         mock.patch.object(setup, "ask", return_value=str(model)):
     status = setup.phase_model(cache, mock.Mock(check=False))
-check("model: path accepted", status == "fixed" and cache.get("model_path") == str(model))
+check("model: path accepted", status == "ok" and cache.get("model_path") == str(model))
 
 # --- context: confirmation and reuse ------------------------------------
 cache = fresh_cache(model_path=str(model))
