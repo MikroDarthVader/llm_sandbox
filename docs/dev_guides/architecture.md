@@ -58,6 +58,7 @@ entry points:  setup.py        deploy.py      run.py
 | `scripts/agents.py` | протокол `Agent`, `LLMAgent` (tool loop, retry) | сборка промпта, файлы |
 | `scripts/round.py` | фазы apply/work/close, бюджеты, порядок ходов | персистентность мира |
 | `scripts/runner.py` | `world_state/world.json`, `Logger`, цикл, resume, pause/broadcast | логика раунда/тулзов |
+| `scripts/runlog.py` | HTML-журнал прогона из тех же записей: промпты, события, цвет | логика раунда/тулзов |
 | `scripts/llm.py` | SSE-клиент llama-server, `server_ok`, `--api-key` | знания о тулзах |
 | `deploy.py`, `run.py` | тонкие CLI над `worlds.py`; `run.py` запускает текущий каталог | бизнес-логика |
 | `setup.py` | установщик (stdlib, до venv): 9 фаз + опциональный `--smoke`; провижнит свой каталог | логика симуляции |

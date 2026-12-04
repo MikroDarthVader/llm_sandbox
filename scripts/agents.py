@@ -64,18 +64,21 @@ class LLMAgent:
                 time.sleep(min(2.0, clock.remaining()))
         raise last if last else RuntimeError("LLM call failed")
 
-    def _messages(self, clock: TurnClock, round_n: int) -> list[dict]:
+    def _messages(self, clock: TurnClock,
+                  round_n: int) -> tuple[list[dict], list[tuple[str, str]]]:
         """System prompt (static base + context sections) and the turn message."""
-        system = context.build_system_prompt(self._system, self._state_dir,
-                                             self.name, round_n, self._cfg)
+        system, sections = context.build_prompt(self._system, self._state_dir,
+                                                self.name, round_n, self._cfg)
         user = context.build_user_message(
             self.name, round_n, clock.budget_s, self._task,
             getattr(self, "broadcast", ""))
-        return [{"role": "system", "content": system},
-                {"role": "user", "content": user}]
+        return ([{"role": "system", "content": system},
+                 {"role": "user", "content": user}], sections)
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
-        messages = self._messages(clock, round_n)
+        messages, sections = self._messages(clock, round_n)
+        log.prompt(self.name, round_n, clock.budget_s, sections,
+                   messages[1]["content"])
         actions = 0
         tokens = 0
 

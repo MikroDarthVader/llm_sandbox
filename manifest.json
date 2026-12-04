@@ -12,6 +12,7 @@
     "scripts/agents.py",
     "scripts/round.py",
     "scripts/runner.py",
+    "scripts/runlog.py",
     "scripts/llm.py",
     "scripts/tools.py",
     "scripts/memory.py",

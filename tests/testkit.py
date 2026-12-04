@@ -105,6 +105,9 @@ class FakeLog:
     def turn_start(self, name, budget):
         self.events.append(("turn_start", name, budget))
 
+    def prompt(self, name, round_n, budget, sections, user):
+        self.events.append(("prompt", name, round_n, budget, list(sections), user))
+
     def action(self, name, index, duration, cut=False):
         self.events.append(("action", name, index, duration, cut))
 

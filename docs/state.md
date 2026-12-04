@@ -27,14 +27,14 @@ llm_sandbox/
 ├── docker-compose.yml      контейнер: ubuntu:22.04 + bind-mount ./world_state/fs:/root
 ├── setup.py                установщик окружения (9 фаз; тема setup.md)
 ├── setup.json              машинный кеш, gitignore, в мир копируется
-├── scripts/                13 модулей рантайма (core, stateio, agents, round, runner, llm,
-│                           tools, context, memory, social, gov, status, worlds)
+├── scripts/                14 модулей рантайма (core, stateio, agents, round, runner, runlog,
+│                           llm, tools, context, memory, social, gov, status, worlds)
 ├── prompts/                base_system.md, user_task.md; genesis.md отсутствует
 ├── tests/                  8 офлайн-наборов + testkit.py (см. dev_guides/testing.md)
 ├── docs/                   README, architecture, state, setup, roadmap, dev_guides/
 ├── resources/llama.cpp/    переносимая CUDA-сборка llama.cpp
 ├── resources/models/       пусто в этом клоне (модель берётся из кеша Ollama)
-├── worlds/                 миры, создаёт deploy.py; в этом клоне пусто
+├── worlds/                 миры, создаёт deploy.py (в git не входят)
 ├── world_state/            состояние мира, если играем в корне (логи, агенты, fs, lock)
 ├── logs/                   report.txt, setup.log, llama-server.log
 └── venv/                   Python 3.12.0; рантайму не нужен (pip-зависимостей нет)
@@ -46,6 +46,7 @@ llm_sandbox/
 | `scripts/agents.py` | `LLMAgent` — цикл генерация → тулколы → результат, один retry; протокол `Agent` для тестов планировщика | `agents.py:LLMAgent` |
 | `scripts/round.py` | `run_round`: перестановка, бюджет, таймеры, отчёт | `round.py:run_round` |
 | `scripts/runner.py` | Точка входа: цикл раундов, логгер, мир, resume, pause/broadcast, `load_cfg` | `runner.py` |
+| `scripts/runlog.py` | HTML-журнал прогона: системный промпт, вводные хода, события с цветовой семантикой | `runlog.py:Renderer` |
 | `scripts/llm.py` | SSE-клиент llama-server на `http.client`, сборка tool calls | `llm.py:LLMClient` |
 | `scripts/tools.py` | 4 JSON-схемы тулзов + `execute_tool` (bash в контейнере, память на хосте) | `tools.py:TOOLS_SCHEMA` |
 | `scripts/memory.py` | Пул заметок агента на хосте: `CHAR_LIMIT=1600`, монотонные id | `memory.py` |
@@ -93,6 +94,10 @@ llm_sandbox/
 ### 3.7 Контейнер
 
 `docker-compose.yml`: сервис `agent-env`, образ `${CONTAINER_IMAGE:-ubuntu:22.04}`, имя `${CONTAINER_NAME:-agent-env}`, `command: ["sleep", "infinity"]`, `working_dir: /root`, bind-mount `./world_state/fs:/root`. Харденинг: `cap_drop: [ALL]`, 9 точечных add-back (CHOWN/DAC_OVERRIDE/FOWNER/FSETID/MKNOD/NET_RAW/SETFCAP/SETGID/SETUID), `no-new-privileges:true`; `read_only` нет — агентам нужен apt, они root в своём контейнере. `run.py` не делает `docker compose down` — контейнер остаётся после выхода (`run.py:main`); это известный B19.
+
+### 3.8 Журнал прогона
+
+`Logger` пишет два стока из одного потока событий (`runner.py:Logger._j`): `world_state/logs/log.jsonl` — машинный журнал и `world_state/logs/run.html` — человеческий документ прогона (`scripts/runlog.py:Renderer`). В HTML `run_start` один раз показывает настройки мира и **общий system prompt** (`prompts/base_system.md`); перед каждым ходом событие `prompt` печатает личные вводные агента — секции контекста (`gov`/`memory`/`social`) и user-сообщение; дальше идут reasoning, генерация, каждый tool call с аргументами, результатом и `_meta`, строки gov и предупреждения. Цвета: у каждого агента свой стабильный оттенок (хеш имени), секции подписаны модулем, tool/result — оранжевый/зелёный, ошибки — красный, gov — циан, reasoning — фиолетовый. Документ дописывается в конец и не закрывается `</body>` (жёсткий kill оставляет читаемый файл), перезагружается раз в 4 с и держит хвост, пока страница не прокручена вверх. Токен в журнал не попадает: `Logger._redacted` вырезает `llm.api_key`.
 
 ## 4. Конфигурация
 
@@ -329,12 +334,12 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
 |---|---|---|---|
 | `resources/llama.cpp/` | Переносимая CUDA-сборка llama.cpp (exe + dll) | нет (`.gitignore`) | работает, нужна setup'у |
 | `resources/models/` | Место для GGUF | нет (`.gitignore`) | пусто; модель берётся из кеша Ollama (`setup.json:428`) |
-| `worlds/` | Миры, создаются `deploy.py` | нет (`.gitignore`) | пусто на снимке 2026-12-03; `checkpoint_NNN` и остаток `setup_smoke/` удалены |
-| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore`) | только рабочие логи; разовые скрипты-пробы удалены 2026-12-03 |
-| `setup.json` | Машинный кеш, 28 ключей | нет (`.gitignore`) | пишется атомарно, копируется в миры (`manifest.json:7`) |
+| `worlds/` | Миры, создаются `deploy.py` | нет (`.gitignore`) | живут здесь; в git не входят |
+| `logs/` | `report.txt`, `setup.log`, `llama-server.log` | нет (`.gitignore`) | только рабочие логи установщика |
+| `setup.json` | Машинный кеш | нет (`.gitignore`) | пишется атомарно, строка `setup.json` в `manifest.json` копирует его в мир |
 | `venv/` | Python 3.12.0 | нет (`.gitignore`) | рантайму не нужен: pip-зависимостей нет |
-| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore`) | создаётся прогоном; на снимке 2026-12-03 очищен |
-| `/world_state/` (корень) | Всё состояние мира, когда корень репозитория работает миром: `world.json`, `logs/log.jsonl`, `agents/`, `admin/`, `fs/`, `run.lock` | нет (`.gitignore`) | создаётся `run.py` на месте |
+| `tests/.work/` | Рабочие папки тестов | нет (`.gitignore`) | создаётся прогоном |
+| `/world_state/` (корень) | Всё состояние мира, когда корень репозитория работает миром: `world.json`, `logs/log.jsonl`, `logs/run.html`, `agents/`, `admin/`, `fs/`, `run.lock` | нет (`.gitignore`) | создаётся `run.py` на месте |
 | `.refactor/` | Временные отчёты аудита | нет | удалены 2026-12-03 |
 
 В git: `run.py`, `deploy.py`, `manifest.json`, `cfg.json`, `docker-compose.yml`, `setup.py`, `scripts/`, `prompts/`, `tests/`, `docs/`; всё остальное из таблицы — машинное или сгенерированное.
@@ -386,6 +391,10 @@ T_prefill(C) = 1.442e-4·C + 1.316e-9·C²       секунд на полный 
   или отсутствующая). `run.py` перед compose делает чекап `api_status` и при проблеме однократно
   запускает `setup.py` в мире; `setup.py --smoke` гасит это через `LLM_SANDBOX_NO_SETUP`.
   Подробности — [README.md](README.md) §«Пайплайн запуска».
+- **Журнал прогона (позже 2026-12-04).** `scripts/runlog.py` пишет `world_state/logs/run.html` из
+  тех же записей, что и `log.jsonl`: общий system prompt один раз (`run_start`), личные вводные
+  перед каждым ходом (`prompt`: секции + user), затем reasoning, генерация, тулзы с результатами,
+  gov-строки и итог. Цветовая семантика, авто-обновление, токен редактируется (`Logger._redacted`).
 
 Живые прогоны (2026-12-04): `setup.py --smoke` — зелёный, изоляция 401; миры на 3–5 агентов
 прошли 2–5 раундов: SOCIAL (чаты, приватность, @mention), GOV (голоса 180/60/60, proposal

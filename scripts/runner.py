@@ -18,7 +18,10 @@ from agents import LLMAgent
 from core import AgentState, WorldState
 from llm import LLMClient, server_ok
 from round import run_round
+from tools import TOOLS_SCHEMA
 from worlds import STATE_DIR
+
+import runlog
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
@@ -42,22 +45,64 @@ def _sigint(sig, frm):
 
 
 class Logger:
-    """Console (ASCII) + `world_state/logs/log.jsonl` mirror."""
+    """Console (ASCII) + `world_state/logs/log.jsonl` + the HTML run log."""
 
     def __init__(self):
         (STATE / "logs").mkdir(parents=True, exist_ok=True)
         self._f = open(STATE / "logs" / "log.jsonl", "a", encoding="utf-8")
         self._buf: dict[str, list[str]] = {}
+        self._html = runlog.Renderer(STATE / "logs" / "run.html")
+        self._html_broken = False
+        print(f"[log] human run log: {STATE / 'logs' / 'run.html'}")
 
     @staticmethod
     def _pause_pending() -> None:
         if _stop["flag"]:
             print(PAUSE_HINT)
 
+    @staticmethod
+    def _redacted(cfg: dict) -> dict:
+        """Config copy safe to log: the llama-server token never enters logs."""
+        safe = {key: value for key, value in cfg.items() if key != "llm"}
+        safe["llm"] = {key: value for key, value in (cfg.get("llm") or {}).items()
+                       if key != "api_key"}
+        return safe
+
     def _j(self, event, **kw):
         record = {"t": round(time.time(), 3), "event": event, **kw}
         self._f.write(json.dumps(record, ensure_ascii=False) + "\n")
         self._f.flush()
+        if self._html_broken:
+            return
+        try:
+            self._html.add(record)
+        except OSError as exc:                      # a log must not kill the run
+            self._html_broken = True
+            print(f"      [warn] human run log disabled: {exc}")
+
+    def run_start(self, world_name, cfg, base_prompt, tools, agent_names,
+                  resumed_round):
+        """The shared starting point: machine-independent settings and the prompt."""
+        self._j("run_start", world=world_name,
+                started=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                resumed_round=int(resumed_round), cfg=self._redacted(cfg),
+                agents=list(agent_names), tools=list(tools),
+                base_prompt=base_prompt)
+
+    def prompt(self, name, round_n, budget_s, sections, user):
+        """What one agent is given at the start of its turn."""
+        self._j("prompt", agent=name, round=int(round_n),
+                budget_s=round(float(budget_s), 2),
+                sections=[{"module": module, "text": text}
+                          for module, text in sections],
+                user=user)
+
+    def close(self) -> None:
+        """Close both sinks; the process may exit right after the last round."""
+        try:
+            self._f.close()
+        finally:
+            self._html.close()
 
     def round_start(self, n, pool, each, order):
         print(f"\n=== ROUND {n} === pool {pool:.2f}s | {len(order)} agents "
@@ -148,6 +193,8 @@ class Logger:
                   f"{totals['used']:>7.2f}s used | "
                   f"{totals['unused']:>7.2f}s unused | "
                   f"{totals['timeouts']} timeouts")
+        self._j("summary", rounds=len(reports), wall_s=round(wall, 2),
+                pool_s=round(pool, 2), agents=per)
 
 
 def _agent_state(data: dict) -> AgentState:
@@ -272,6 +319,9 @@ def main() -> int:
 
     system = read_required("prompts/base_system.md")
     task = read_required("prompts/user_task.md")
+    log.run_start(Path.cwd().name, cfg, system,
+                  [schema["function"]["name"] for schema in TOOLS_SCHEMA],
+                  [state.name for state in world.agents], world.round)
     client_host = cfg["llm"]["host"]
     client_port = int(cfg["llm"]["port"])
     if not server_ok(client_host, client_port):

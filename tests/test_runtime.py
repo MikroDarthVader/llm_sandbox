@@ -11,6 +11,7 @@ token plumbing.
 import io
 import json
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -32,6 +33,7 @@ import llm               # noqa: E402
 import memory            # noqa: E402
 import round as round_mod  # noqa: E402
 import run as run_mod    # noqa: E402
+import runlog            # noqa: E402
 import runner            # noqa: E402
 import social            # noqa: E402
 import status            # noqa: E402
@@ -301,6 +303,12 @@ class FlakyClient:
 
 
 class EchoLog:
+    def __init__(self):
+        self.prompts = []
+
+    def prompt(self, name, round_n, budget, sections, user):
+        self.prompts.append((name, round_n, budget, list(sections), user))
+
     def piece(self, *a, **k): pass
     def generation(self, *a, **k): pass
     def tool(self, *a, **k): pass
@@ -312,10 +320,16 @@ flaky = FlakyClient()
 agent = agents.LLMAgent(core.AgentState("Alice"), flaky,
                         {"llm": {"max_tokens": 10}}, "system", "task", "",
                         state_dir=str(turn_dir), agent_names=["Alice"])
+turn_log = EchoLog()
 with mock.patch("agents.time.sleep"):
-    result = agent.take_turn(core.TurnClock(5.0), 1, EchoLog())
+    result = agent.take_turn(core.TurnClock(5.0), 1, turn_log)
 check("agent: one retry then done",
       flaky.calls == 2 and result.ended_by == "done", (flaky.calls, result.ended_by))
+check("agent: the turn logs its personal prompt once",
+      len(turn_log.prompts) == 1 and turn_log.prompts[0][0] == "Alice",
+      turn_log.prompts)
+check("agent: the logged prompt carries the user message",
+      "Your name: Alice" in turn_log.prompts[0][4])
 
 # --- worlds: deploy naming, cwd-only run, one writer --------------------
 repo = workdir("repo")
@@ -376,6 +390,84 @@ except SystemExit:
 check("lock: second run is refused", blocked)
 lock.unlink()
 check("lock: release allows a new run", run_mod.acquire_lock(lock_world).is_file())
+
+# --- human run log: one HTML document with prompts and events -----------
+page_dir = workdir("runlog")
+renderer = runlog.Renderer(page_dir / "run.html")
+cfg_page = {"seed": 7, "rounds": 1,
+            "budget": {"total_pool_s": 300.0, "mrot_s": 20.0},
+            "gov": {"proposal_window_rounds": 10},
+            "llm": {"max_tokens": 600, "temperature": 1.0, "top_p": 0.95,
+                    "top_k": 64}}
+records = [
+    {"t": 1, "event": "run_start", "world": "w1", "started": "2026-12-04T00:00:00",
+     "resumed_round": 0, "cfg": cfg_page, "agents": ["Alice", "Bob"],
+     "tools": ["run_bash", "memory_add"], "base_prompt": "You are <agent> & co."},
+    {"t": 2, "event": "round_start", "round": 1, "pool_s": 300.0,
+     "each_s": 150.0, "order": ["Alice", "Bob"]},
+    {"t": 3, "event": "prompt", "agent": "Alice", "round": 1, "budget_s": 150.0,
+     "sections": [{"module": "memory", "text": "note <b>"}],
+     "user": "Your name: Alice. Round 1."},
+    {"t": 4, "event": "reasoning", "agent": "Alice", "text": "think"},
+    {"t": 5, "event": "tool", "agent": "Alice", "tool": "run_bash",
+     "args": {"command": "ls"},
+     "res": {"output": "ok", "exit_code": 0,
+             "_meta": {"elapsed_s": 0.1, "remaining_budget_s": 149.9, "round": 1}}},
+    {"t": 6, "event": "gen", "agent": "Alice", "text": "done",
+     "tokens": 3, "reasoning": 0, "ttft_s": 0.2, "aborted": False, "finish": "stop"},
+    {"t": 7, "event": "turn", "agent": "Alice", "budget_s": 150.0,
+     "elapsed_s": 2.0, "ended_by": "done", "actions": 1, "note": "3 tok"},
+    {"t": 8, "event": "prompt", "agent": "Bob", "round": 1, "budget_s": 150.0,
+     "sections": [], "user": "Your name: Bob. Round 1."},
+    {"t": 9, "event": "gen", "agent": "Bob", "text": "", "tokens": 0,
+     "reasoning": 0, "ttft_s": None, "aborted": False, "finish": "stop"},
+    {"t": 10, "event": "turn", "agent": "Bob", "budget_s": 150.0,
+     "elapsed_s": 1.0, "ended_by": "done", "actions": 0, "note": "0 tok"},
+    {"t": 11, "event": "round_end", "round": 1, "wall_s": 3.0, "pool_s": 300.0},
+    {"t": 12, "event": "summary", "rounds": 1, "wall_s": 3.0, "pool_s": 300.0,
+     "agents": {"Alice": {"actions": 1, "used": 2.0, "unused": 148.0,
+                          "timeouts": 0}}},
+]
+for record in records:
+    renderer.add(record)
+renderer.close()
+page = (page_dir / "run.html").read_text(encoding="utf-8")
+check("runlog: the document is self-contained",
+      page.startswith("<!doctype html>") and "<style>" in page and "</html>" not in page)
+check("runlog: the shared system prompt is shown once and escaped",
+      page.count("shared by all agents") == 1 and "You are &lt;agent&gt;" in page)
+check("runlog: sections and the user message are labelled",
+      "memory · context" in page and "note &lt;b&gt;" in page
+      and "user message" in page)
+check("runlog: tool call and result share one view with timing",
+      "run_bash" in page and '"command"' in page and "remaining 149.9s" in page)
+check("runlog: generation, turn and round lines are rendered",
+      "generation" in page and "2.00s used" in page and "round 1 end" in page)
+check("runlog: an empty response is named, not silently blank",
+      "(empty response)" in page)
+check("runlog: the summary table ends the run",
+      "<b>summary</b>" in page and "Alice" in page)
+hues = set(re.findall(r"--agent:hsl\((\d+)", page))
+check("runlog: each agent gets its own colour", len(hues) == 2, hues)
+
+state_dir = workdir("runlog-state")
+secret_cfg = {"seed": 1, "rounds": 1, "budget": {"total_pool_s": 10.0},
+              "llm": {"port": 8090, "api_key": "SECRET"}}
+with mock.patch.object(runner, "STATE", state_dir), quiet():
+    logger = runner.Logger()
+    logger.run_start("w1", secret_cfg, "base prompt", ["run_bash"], ["Alice"], 0)
+    logger.prompt("Alice", 1, 5.0, [("gov", "event line")], "your turn")
+    logger.summary([])
+    logger.close()
+jsonl = (state_dir / "logs" / "log.jsonl").read_text(encoding="utf-8")
+logger_page = (state_dir / "logs" / "run.html").read_text(encoding="utf-8")
+check("runlog: jsonl and html receive the same events",
+      '"event": "run_start"' in jsonl and "base prompt" in logger_page
+      and "your turn" in logger_page)
+check("runlog: the api key is redacted from both sinks",
+      "SECRET" not in jsonl and "SECRET" not in logger_page)
+check("runlog: prompt records carry sections and user text",
+      '"sections"' in jsonl and '"module": "gov"' in jsonl)
 
 print()
 finish("runtime checks")
