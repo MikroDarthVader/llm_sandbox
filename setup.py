@@ -5,7 +5,8 @@ stdlib only: the script runs before a venv exists.
 Phases: python -> docker -> llama -> model -> port -> context -> server -> smoke -> report.
 
     python setup.py            interactive: asks for whatever is missing in setup.json
-    python setup.py --check    diagnostics only, no mutations, no traffic
+    python setup.py --check    diagnostics only: no setup.json writes, no traffic
+                               (the log file is still appended)
     python setup.py --reset    ignore setup.json
     python setup.py --deep     full smoke with the real LLM + model sha256
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -29,7 +31,6 @@ import struct
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -37,13 +38,17 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 SETUP_JSON = REPO_ROOT / "setup.json"
-CFG_JSON = REPO_ROOT / "cfg.json"
 VENV_DIR = REPO_ROOT / "venv"
 MODELS_DIR = REPO_ROOT / "models"
 LOGS_DIR = REPO_ROOT / "logs"
 TOOLS_DIR = REPO_ROOT / "llama.cpp"
 SETUP_LOG = LOGS_DIR / "setup.log"
 LLAMA_LOG = LOGS_DIR / "llama-server.log"
+
+# World layout rules (manifest, copy, world detection) live in scripts/worlds.py
+# so setup, deploy.py and run.py cannot drift apart.
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import worlds as worldlib  # noqa: E402
 
 CACHE_VERSION = 3    # 2 -> 3: the old cache could hold an auto-selected model
 MIN_PYTHON = (3, 10)
@@ -131,6 +136,22 @@ def ask_choice(prompt: str, default: str, choices: tuple[str, ...]) -> str:
             return answer
         log(f"expected one of {choices}", "WARN")
     return default
+
+
+def _ask_int(prompt: str, default: int) -> int:
+    """ask() plus parsing: an empty or non-numeric answer keeps *default*."""
+    try:
+        return int(ask(prompt, str(default)))
+    except ValueError:
+        return default
+
+
+def _check_stop(args, message: str, level: str = "WARN") -> bool:
+    """True when a --check run must fail instead of mutating the machine."""
+    if not args.check:
+        return False
+    log(message, level)
+    return True
 
 
 def run(cmd: list[str], timeout: float = 30, *, input_text: str | None = None,
@@ -384,7 +405,7 @@ def _read_with_progress(resp, progress: bool) -> bytes:
 
 def http_json(url: str, *, timeout: float = 20) -> dict | None:
     try:
-        raw = http_bytes(url, timeout=timeout, first=None)
+        raw = http_bytes(url, timeout=timeout)
         return json.loads(raw.decode("utf-8"))
     except Exception as exc:                        # noqa: BLE001
         log(f"json fetch failed {url}: {str(exc)[:160]}", "WARN")
@@ -471,9 +492,9 @@ def _gguf_done(kv: dict) -> bool:
         return False
     has_heads = bool({f"{arch}.attention.head_count_kv",
                       f"{arch}.attention.head_count"} & kv.keys())
-    has_dims = (f"{arch}.attention.key_length" in kv
-                and f"{arch}.attention.value_length" in kv) \
-        or f"{arch}.embedding_length" in kv
+    has_dims = ((f"{arch}.attention.key_length" in kv
+                 and f"{arch}.attention.value_length" in kv)
+                or f"{arch}.embedding_length" in kv)
     return has_heads and has_dims
 
 
@@ -635,7 +656,7 @@ def gpu_free_mib() -> int:
     """Free VRAM. nvidia-smi is called once per run (~1s)."""
     global _GPU_FREE
     if _GPU_FREE is None:
-        _GPU_FREE = _gpu_free_uncached()
+        _GPU_FREE = gpu_usage_mib()[0]
     return _GPU_FREE
 
 
@@ -643,7 +664,7 @@ def gpu_total_mib() -> int:
     """Total VRAM of the card (not what is free right now)."""
     global _GPU_TOTAL
     if _GPU_TOTAL is None:
-        _GPU_TOTAL = _gpu_total_uncached()
+        _GPU_TOTAL = gpu_usage_mib()[1]
     return _GPU_TOTAL
 
 
@@ -661,14 +682,6 @@ def gpu_usage_mib() -> tuple[int, int]:
     except (ValueError, IndexError):
         return 0, 0
     return free, total
-
-
-def _gpu_free_uncached() -> int:
-    return gpu_usage_mib()[0]
-
-
-def _gpu_total_uncached() -> int:
-    return gpu_usage_mib()[1]
 
 
 def gpu_name() -> str:
@@ -805,7 +818,8 @@ def is_our_llama(pid: int, port: int) -> bool:
     if "llama" not in image:
         return False
     cmdline = proc_cmdline(pid)
-    return not cmdline or str(port) in cmdline
+    # Exact port token: "8090" must not match "--port 18090" in another process.
+    return not cmdline or re.search(rf"(?<!\d){int(port)}(?!\d)", cmdline) is not None
 
 
 def kill_pid(pid: int) -> bool:
@@ -860,8 +874,8 @@ def recover_api_key(cache: Cache, port: int) -> str:
 # --------------------------------------------------------------------------- #
 
 def _python_ok(exe: str) -> tuple[bool, str]:
-    if sys.platform == "win32" and Path(exe).exists() \
-            and Path(exe).suffix.lower() != ".exe":
+    if (sys.platform == "win32" and Path(exe).exists()
+            and Path(exe).suffix.lower() != ".exe"):
         return False, f"not a PE binary: {exe}"
     rc, out = run([exe, "-c",
                    "import sys; print('.'.join(map(str, sys.version_info[:3])));"
@@ -937,8 +951,8 @@ def requirements_text() -> str:
 def ensure_requirements(venv_python: Path) -> None:
     if not requirements_text():
         return
-    pip = venv_python.with_name("pip.exe") if sys.platform == "win32" \
-        else venv_python.with_name("pip")
+    pip = (venv_python.with_name("pip.exe") if sys.platform == "win32"
+           else venv_python.with_name("pip"))
     log("installing requirements.txt into the venv")
     rc, out = run([str(pip), "install", "-r", str(REPO_ROOT / "requirements.txt")],
                   timeout=900)
@@ -979,7 +993,7 @@ def _probe_writable(worlds: Path, python: str, tag: str) -> str:
 
 def _worlds_dir_problem() -> str:
     """Can setup itself write where the worlds live? Empty string = yes."""
-    worlds = REPO_ROOT / "worlds"
+    worlds = REPO_ROOT / worldlib.WORLDS_DIR
     try:
         worlds.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1006,8 +1020,7 @@ def _venv_docker_problem(venv_python: Path, cache: Cache) -> str:
                    "--format", "{{.Server.Version}}"], timeout=40)
     if rc == 0:
         return ""
-    lowered = out.lower()
-    if "permission denied" in lowered or "access is denied" in lowered:
+    if _access_denied(out):
         return "venv cannot reach the Docker named pipe (permission denied)"
     return ""                       # daemon down or another cause: not the venv
 
@@ -1021,7 +1034,7 @@ def _venv_worlds_problem(venv_python: Path, cache: Cache) -> str:
     Docker. The worlds directory itself inherits Low, so the write probe alone
     is not enough - the Docker probe is the decisive one.
     """
-    worlds = REPO_ROOT / "worlds"
+    worlds = REPO_ROOT / worldlib.WORLDS_DIR
     problem = _probe_writable(worlds, str(venv_python), "venv")
     if problem:
         return f"venv cannot write to {worlds} ({problem})"
@@ -1043,8 +1056,7 @@ def phase_python(cache: Cache, args) -> str:
         ok, info = _python_ok(sys.executable)
         found = info if ok else find_python()
         if not found:
-            if args.check:
-                log("python 3.10+ not found", "ERROR")
+            if _check_stop(args, "python 3.10+ not found", "ERROR"):
                 return "fail"
             found = install_python()
             if not found:
@@ -1082,8 +1094,7 @@ def phase_python(cache: Cache, args) -> str:
         else:
             log("venv is broken - recreating", "WARN")
             shutil.rmtree(VENV_DIR, ignore_errors=True)
-    if args.check:
-        log("venv is missing (it will be created in a normal run)", "WARN")
+    if _check_stop(args, "venv is missing (it will be created in a normal run)"):
         return "fail"
 
     log(f"creating venv: {VENV_DIR}")
@@ -1151,6 +1162,12 @@ def install_docker_desktop() -> str | None:
     return str(exe) if exe.is_file() else find_docker()
 
 
+def _access_denied(text: str) -> bool:
+    """Windows reports a blocked Docker named pipe as one of these errors."""
+    lowered = text.lower()
+    return "permission denied" in lowered or "access is denied" in lowered
+
+
 def docker_state(docker: str) -> tuple[str, str]:
     """up | denied | down - and why exactly.
 
@@ -1162,10 +1179,10 @@ def docker_state(docker: str) -> tuple[str, str]:
     if sys.platform == "win32" and Path(docker).suffix.lower() != ".exe":
         return "down", f"refusing to run a non-exe: {docker}"
     rc, out = run([docker, "version", "--format", "{{.Server.Version}}"], timeout=25)
-    if rc == 0 and out.strip() and "error during connect" not in out.lower():
-        return "up", out.strip()
     lowered = out.lower()
-    if "permission denied" in lowered or "access is denied" in lowered:
+    if rc == 0 and out.strip() and "error during connect" not in lowered:
+        return "up", out.strip()
+    if _access_denied(out):
         return "denied", out.strip()
     return "down", out.strip()
 
@@ -1218,9 +1235,8 @@ def phase_docker(cache: Cache, args) -> str:
             log(f"cached docker is not an exe ({docker}) - searching again", "WARN")
         found = find_docker()
         if not found:
-            if args.check:
-                log("docker.exe not found (a normal run would offer to install it)",
-                    "WARN")
+            if _check_stop(args, "docker.exe not found (a normal run would "
+                                 "offer to install it)"):
                 return "fail"
             found = install_docker_desktop()
             if not found:
@@ -1266,8 +1282,7 @@ def phase_docker(cache: Cache, args) -> str:
 
     rc, _ = run([docker, "image", "inspect", IMAGE], timeout=20)
     if rc != 0:
-        if args.check:
-            log(f"the {IMAGE} image is missing (a normal run would pull it)", "WARN")
+        if _check_stop(args, f"the {IMAGE} image is missing (a normal run would pull it)"):
             return "fail"
         answer = ask_choice(f"Pull the {IMAGE} image (~30 MB)? (y/n)", "y", ("y", "n"))
         if answer != "y":
@@ -1369,7 +1384,6 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
 
     def fetch_zip(name: str) -> bool:
         archive_path = LOGS_DIR / name
-        size = archive_path.stat().st_size if archive_path.exists() else 0
         try:
             download_to(base + name, archive_path, timeout=1800, progress=True)
         except RuntimeError as exc:
@@ -1381,6 +1395,7 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
                 "ERROR")
             archive_path.unlink(missing_ok=True)
             return False
+        extracted_mib = archive_path.stat().st_size // MIB
         try:
             with zipfile.ZipFile(archive_path) as archive:
                 archive.extractall(TOOLS_DIR)
@@ -1389,7 +1404,7 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
             return False
         finally:
             archive_path.unlink(missing_ok=True)
-        log(f"{name}: extracted ({size} -> {archive_path.name})")
+        log(f"{name}: extracted ({extracted_mib} MiB)")
         return True
 
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1445,9 +1460,8 @@ def phase_llama(cache: Cache, args) -> str:
             return "ok"
         log(f"llama: {source}")
     else:
-        if args.check:
-            log("llama.cpp not found (a normal run would install it from GitHub)",
-                "WARN")
+        if _check_stop(args, "llama.cpp not found (a normal run would "
+                             "install it from GitHub)"):
             return "fail"
         answer = ask_choice("llama.cpp not found. Install the CUDA build from "
                             "GitHub? (y/n)", "y", ("y", "n"))
@@ -1486,14 +1500,14 @@ def phase_llama(cache: Cache, args) -> str:
         log("no CUDA GPU found: only NVIDIA is supported", "ERROR")
         return "fail"
     cache.set("gpu_name", name)
+    total_mib = gpu_total_mib()
     if not free_mib:
         warn("free VRAM is unknown - the context has to be set manually")
     else:
-        total_mib = gpu_total_mib()
         busy = total_mib - free_mib
         log(f"GPU: {name}, {free_mib} MiB free of {total_mib} ({busy} MiB in use)")
     cache.set("vram_free_mib", free_mib)
-    cache.set("vram_total_mib", gpu_total_mib())
+    cache.set("vram_total_mib", total_mib)
     cache.set("ram_total_mib", ram_total_mib())
     cache.set("llama_exe", exe)
     cache.set("llama_subcmd", subcmd)
@@ -1716,15 +1730,16 @@ def _fit_verdict(size_mib: int, meta: dict) -> str:
     free = gpu_free_mib()
     if not free:
         return "VRAM unknown"
+    total = gpu_total_mib()
     if not fits_weights(meta, size_mib, free):
-        plan = plan_context(meta, size_mib, gpu_total_mib() or free)
+        plan = plan_context(meta, size_mib, total or free)
         if plan["estimable"] and plan["ctx_max"] >= MIN_CTX:
             return (f"does not fit now, {plan['ctx_max'] // 1024}k on a free card")
         return "does not fit"
     plan = plan_context(meta, size_mib, free)
     if not plan["estimable"]:
         return "fits, KV not estimated"
-    busy = gpu_total_mib() - free if gpu_total_mib() else 0
+    busy = total - free if total else 0
     if plan["ctx_max"] < MIN_CTX and busy > 512:
         return f"fits, but VRAM is busy ({busy} MiB) - close something"
     if plan["ctx_max"] < MIN_CTX:
@@ -1874,11 +1889,7 @@ def phase_port(cache: Cache, args) -> str:
         print(f"    (--check: would take port {picked})")
         return "ok"
 
-    answer = ask(f"Port ({port_state(picked)[1]})", str(picked))
-    try:
-        chosen = int(answer)
-    except ValueError:
-        chosen = picked
+    chosen = _ask_int(f"Port ({port_state(picked)[1]})", picked)
     ok, why = port_state(chosen)
     if not ok:
         log(f"{why}; using {picked}", "WARN")
@@ -1902,10 +1913,10 @@ def phase_context(cache: Cache, args) -> str:
     # "free now" is wrong and reports a false "does not fit". The context is
     # already fixed in /props; reuse it.
     port = int(cache.get("port") or 0)
-    if port and server_health(port)[0] == "ok" \
-            and server_model_matches(port, model_path):
+    if (port and server_health(port)[0] == "ok"
+            and server_model_matches(port, model_path)):
         props = http_get_json(port, "/props") or {}
-        actual = (props.get("default_generation_settings", {}) or {}).get("n_ctx")
+        actual = _settings_n_ctx(props)
         if actual:
             cache.set("ctx", int(actual))
             if args.ctx and int(args.ctx) != int(actual):
@@ -1923,9 +1934,11 @@ def phase_context(cache: Cache, args) -> str:
     cache.set("vram_free_mib", free_mib)
 
     plan = plan_context(meta, weights_mib, free_mib, BUFFER_MIB)
-    kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/token"
-               + ("" if plan["exact"] else " (estimate)")) if plan["estimable"] \
-        else "KV not estimable (hybrid attention)"
+    if plan["estimable"]:
+        kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/token"
+                   + ("" if plan["exact"] else " (estimate)"))
+    else:
+        kv_note = "KV not estimable (hybrid attention)"
     log(f"weights {weights_mib} MiB, free {free_mib} MiB, "
         f"buffers {BUFFER_MIB} MiB, {kv_note}")
     ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
@@ -1975,11 +1988,7 @@ def phase_context(cache: Cache, args) -> str:
         print(f"    (--check: would take context {default})")
         return "ok"
 
-    answer = ask("Context", str(default))
-    try:
-        chosen = int(answer)
-    except ValueError:
-        chosen = default
+    chosen = _ask_int("Context", default)
     if plan["estimable"] and chosen > ctx_max:
         if plan["exact"]:
             warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")
@@ -2021,7 +2030,6 @@ def _http_json(port: int, path: str, *, method: str = "GET",
     go through it. Every call carries the server token unless auth=False; that
     is used only to prove an unauthenticated caller gets rejected (isolation).
     """
-    import http.client
     body = json.dumps(payload) if payload is not None else None
     headers: dict[str, str] = {}
     if body:
@@ -2053,6 +2061,12 @@ def http_get_json(port: int, path: str, timeout: float = 2.0) -> dict | None:
     if status != 200:
         return {"_status": status}
     return payload
+
+
+def _settings_n_ctx(props: dict) -> int | None:
+    """n_ctx from /props default_generation_settings (None = not reported)."""
+    settings = props.get("default_generation_settings", {}) or {}
+    return settings.get("n_ctx")
 
 
 def server_health(port: int, timeout: float = 2.0) -> tuple[str, dict | None]:
@@ -2217,6 +2231,12 @@ def _explain_server_crash() -> None:
             "ERROR")
 
 
+def _chat_message(body: dict | None) -> dict:
+    """The first choice's message from a chat-completions response."""
+    choice = ((body or {}).get("choices") or [{}])[0]
+    return choice.get("message") or {}
+
+
 def _probe_chat_once(port: int) -> tuple[bool, str, dict]:
     payload = {
         "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
@@ -2230,8 +2250,7 @@ def _probe_chat_once(port: int) -> tuple[bool, str, dict]:
         return False, error, stats
     if status != 200:
         return False, f"HTTP {status}", stats
-    choice = ((body or {}).get("choices") or [{}])[0]
-    message = choice.get("message") or {}
+    message = _chat_message(body)
     stats["text"] = (message.get("content") or "").strip()
     stats["reasoning"] = len(message.get("reasoning_content") or "")
     return bool(stats["text"]), stats["text"][:80] or "(empty)", stats
@@ -2264,7 +2283,7 @@ def _probe_tools_once(port: int) -> tuple[bool, str]:
         return False, error
     if status != 200:
         return False, f"HTTP {status}"
-    message = (((body or {}).get("choices") or [{}])[0].get("message") or {})
+    message = _chat_message(body)
     calls = message.get("tool_calls") or []
     if calls:
         return True, str(calls[0].get("function", {}).get("name"))
@@ -2410,8 +2429,7 @@ def phase_server(cache: Cache, args) -> str:
              "event and kept in the turn context, otherwise prefill starts from "
              "scratch")
     props = http_get_json(port, "/props") or {}
-    actual_ctx = (props.get("default_generation_settings", {}) or {}).get("n_ctx") \
-        or props.get("n_ctx")
+    actual_ctx = _settings_n_ctx(props) or props.get("n_ctx")
     if actual_ctx:
         log(f"the server reports context {actual_ctx} (requested {ctx})")
     return "fixed"
@@ -2491,22 +2509,18 @@ def phase_smoke(cache: Cache, args) -> str:
     if not args.deep:
         log("L2 not started: it needs --deep (a full cycle with the real LLM)")
         return "ok"
-    if args.check:
-        log("--check: L2 not started", "WARN")
+    if _check_stop(args, "--check: L2 not started"):
         return "fail"
 
-    target = REPO_ROOT / "worlds" / "setup_smoke"
+    target = REPO_ROOT / worldlib.WORLDS_DIR / "setup_smoke"
     if target.exists():
         shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True)
-    manifest = json.loads((REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
-    for rel in manifest.get("include", []):
-        src = REPO_ROOT / rel
-        if not src.is_file():
-            continue
-        dst = target / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+    try:
+        worldlib.copy_manifest(REPO_ROOT, target)
+    except (worldlib.ManifestError, OSError) as exc:
+        log(f"L2: cannot prepare the smoke world: {exc}", "ERROR")
+        return "fail"
     cfg = json.loads((target / "cfg.json").read_text(encoding="utf-8"))
     cfg.update({"rounds": 1})
     cfg["agents"] = [{"name": "Smoke"}]
@@ -2599,8 +2613,8 @@ def phase_report(cache: Cache, args) -> str:
 
     free, total = gpu_usage_mib()       # one nvidia-smi call, measured now
     port = int(cache.get("port") or 0)
-    server_up = bool(cache.get("server_pid")) and bool(port) \
-        and server_health(port)[0] == "ok"
+    server_up = (bool(cache.get("server_pid")) and bool(port)
+                 and server_health(port)[0] == "ok")
     if total:
         busy = total - free
         print(f"\n  VRAM: {free} MiB free of {total} ({busy} MiB in use)")

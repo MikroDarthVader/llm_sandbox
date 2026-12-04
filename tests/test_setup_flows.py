@@ -6,47 +6,25 @@ flags, server reuse, failure paths and phase order.
     python tests/test_setup_flows.py
 """
 import importlib.util
-import os
 import sys
 from pathlib import Path
 from unittest import mock
 
-SETUP = Path(__file__).resolve().parent.parent / "setup.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, finish, workdir  # noqa: E402  (import path set above)
+
+SETUP = REPO / "setup.py"
 spec = importlib.util.spec_from_file_location("setup_flows_mod", SETUP)
 setup = importlib.util.module_from_spec(spec)
 sys.modules["setup_flows_mod"] = setup
 spec.loader.exec_module(setup)
 setup._init_console()
 
-# A work directory inside the repository, not in %TEMP%: mkdtemp creates a
-# directory whose DACL only lists the user, and the sandbox token is denied.
-WORK = Path(__file__).resolve().parent.parent / f".test_tmp_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
-_seq = 0
-
-
-def workdir() -> Path:
-    global _seq
-    _seq += 1
-    path = WORK / f"case{_seq}"
-    path.mkdir(exist_ok=True)
-    return path
-
-
 # All logs go to a temporary directory so the tests do not write logs/setup.log.
 TEST_LOGS = workdir() / "logs"
 TEST_LOGS.mkdir()
 setup.LOGS_DIR = TEST_LOGS
 setup.SETUP_LOG = TEST_LOGS / "setup.log"
-
-failures = []
-
-
-def check(name, condition, detail=""):
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
 
 
 def fresh_cache(**values):
@@ -347,6 +325,18 @@ with mock.patch.object(setup, "_http_json", return_value=(
     ok, _ = setup.probe_tools(9000)
 check("tools probe: gives up after the attempts", not ok)
 
+# The cached server pid must match an exact port token, not a substring.
+with mock.patch.object(setup, "proc_image", return_value="llama.exe"), \
+        mock.patch.object(setup, "proc_cmdline",
+                          return_value="llama.exe serve --port 18090"):
+    check("process: port 8090 does not match 18090 in a command line",
+          not setup.is_our_llama(1234, 8090))
+with mock.patch.object(setup, "proc_image", return_value="llama.exe"), \
+        mock.patch.object(setup, "proc_cmdline",
+                          return_value="llama.exe serve --port 8090"):
+    check("process: an exact port match still identifies our server",
+          setup.is_our_llama(1234, 8090))
+
 # --- world interpreter ---------------------------------------------------
 check("world python: usable venv", setup.world_python(fresh_cache(venv="v")) == "v")
 check("world python: Low venv -> system python",
@@ -447,8 +437,4 @@ with mock.patch.object(setup, "PHASES", fake_phases), \
 check("main: server token loaded from setup.json before the phases",
       setup._API_KEY == "cafebabe", setup._API_KEY)
 
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    sys.exit(1)
-print("all behavioural checks passed")
+finish("setup flow checks")

@@ -1,30 +1,22 @@
 """Pure-function checks for setup.py. Runs without docker and without a server."""
 import importlib.util
-import json
 import socket
 import sys
-import tempfile
 from pathlib import Path
 
-SETUP = Path(__file__).resolve().parent.parent / "setup.py"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, finish, workdir  # noqa: E402  (import path set above)
+
+SETUP = REPO / "setup.py"
 spec = importlib.util.spec_from_file_location("setup_mod", SETUP)
 setup = importlib.util.module_from_spec(spec)
 sys.modules["setup_mod"] = setup
 spec.loader.exec_module(setup)
 setup._init_console()
 
-failures = []
-
-
-def check(name, condition, detail=""):
-    status = "ok  " if condition else "FAIL"
-    print(f"[{status}] {name}{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
-
 
 def fake_cache(**values):
-    cache = setup.Cache(Path(tempfile.gettempdir()) / "setup_test_cache.json", reset=True)
+    cache = setup.Cache(workdir() / "setup_test_cache.json", reset=True)
     for key, value in values.items():
         cache.set(key, value)
     return cache
@@ -168,8 +160,4 @@ check("path: slash normalisation",
 check("ram: detected", setup.ram_total_mib() > 0, setup.ram_total_mib())
 check("gpu: free VRAM", setup.gpu_free_mib() > 0, setup.gpu_free_mib())
 
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    sys.exit(1)
-print("all checks passed")
+finish("setup checks")
