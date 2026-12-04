@@ -320,8 +320,9 @@ check("agent: one retry then done",
 # --- worlds: deploy naming, cwd-only run, one writer --------------------
 repo = workdir("repo")
 (repo / "worlds" / "world_003").mkdir(parents=True)
-check("deploy: next world name skips used numbers",
-      worlds.next_world_name(repo / "worlds") == "world_004")
+check("deploy: the smallest free world number is used",
+      worlds.next_world_name(repo / "worlds") == "world_001",
+      worlds.next_world_name(repo / "worlds"))
 check("deploy: launch hint is relative to the repo",
       worlds.display(repo, repo / "worlds" / "my_world")
       == "worlds/my_world", worlds.display(repo, repo / "worlds" / "my_world"))

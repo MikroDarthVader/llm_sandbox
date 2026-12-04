@@ -1,10 +1,14 @@
 """World layout helpers shared by deploy.py, run.py and setup.py.
 
 A world is a directory with a runner, a config and a compose file, created by
-copying the files listed in the master `manifest.json`. Runtime artifacts live
-in one `world_state/` directory inside the world (and in the repository root
-when the root itself runs as a world). Keeping those rules here means the
-three entry points cannot drift apart.
+copying the files listed in `manifest.json`. Any directory with that manifest is
+a valid source, so a world can be snapshotted into another world; there is no
+privileged project root. setup.py provisions the directory it sits in, and each
+world keeps its own setup.json, venv/, resources/ and logs/.
+
+Runtime artifacts live in one `world_state/` directory inside the world (and in
+the repository root when the root itself runs as a world). Keeping those rules
+here means the entry points cannot drift apart.
 """
 from __future__ import annotations
 
@@ -61,15 +65,31 @@ def valid_name(name) -> bool:
 
 
 def next_world_name(base: Path) -> str:
-    """world_NNN where N is the highest existing worlds/world_<digits> + 1."""
+    """world_NNN with the smallest free number: a gap is reused, not skipped."""
     try:
         entries = list(Path(base).iterdir())
     except OSError:                     # the worlds/ directory does not exist yet
         entries = []
-    numbers = [int(match.group(1)) for path in entries
-               if path.is_dir()
-               and (match := re.fullmatch(r"world_(\d+)", path.name))]
-    return f"world_{max(numbers, default=0) + 1:03d}"
+    used = {int(match.group(1)) for path in entries
+            if path.is_dir()
+            and (match := re.fullmatch(r"world_(\d+)", path.name))}
+    number = 1
+    while number in used:
+        number += 1
+    return f"world_{number:03d}"
+
+
+def deploy_target(root, value) -> Path:
+    """Where a deploy lands.
+
+    A bare name (no separator, no drive) means ``<root>/worlds/<name>``; anything
+    else is a path and is used as given, because its last component is the world
+    name. Callers validate that name and that the directory is free or empty.
+    """
+    text = str(value)
+    if text and "/" not in text and "\\" not in text and not Path(text).drive:
+        return Path(root) / WORLDS_DIR / text
+    return Path(text).expanduser()
 
 
 def display(root, path) -> str:

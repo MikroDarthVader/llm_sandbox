@@ -1,6 +1,7 @@
 {
   "include": [
     "deploy.py",
+    "setup.py",
     "run.py",
     "manifest.json",
     "cfg.json",

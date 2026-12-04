@@ -1,11 +1,17 @@
-"""Snapshot the current environment into a world directory (manifest whitelist).
+"""Snapshot the current world into a new world directory (manifest whitelist).
 
 Usage:
-    python deploy.py              # next free name: worlds/world_001, world_002, ...
+    python deploy.py              # next free worlds/world_NNN (smallest gap)
     python deploy.py my_world     # worlds/my_world
-    python deploy.py --to path    # explicit directory (inside or outside the repo)
+    python deploy.py --to my_world        # the same, as a bare name
+    python deploy.py --to D:\\worlds\\my_world  # exactly there (last dir = world name)
 
-Only copies files. Run the world from inside it: `cd <world> && python run.py`.
+Deployment takes the source from the current directory, whatever it is: the
+repository root or an already deployed world. Only files listed in that
+directory's manifest.json are copied, so runtime state (world_state/) never
+travels. Run the world from inside it: `cd <world> && python setup.py` first and
+`python run.py` after; setup provisions the copy for this machine.
+
 The layout rules (manifest, naming, atomic copy) live in scripts/worlds.py.
 """
 import argparse
@@ -29,11 +35,12 @@ def launch_hint(target: Path) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="snapshot the environment into a world")
+    parser = argparse.ArgumentParser(description="snapshot the current world into a new one")
     parser.add_argument("name", nargs="?",
-                        help="world name under worlds/ (default: next free world_NNN)")
-    parser.add_argument("--to", type=Path, default=None,
-                        help="explicit target directory instead of worlds/<name>")
+                        help="world name under worlds/ (default: smallest free world_NNN)")
+    parser.add_argument("--to", default=None,
+                        help="target world: a bare name means worlds/<name>; a path is "
+                             "used as is, and its last component is the world name")
     args = parser.parse_args()
     if args.name and args.to:
         sys.exit("error: use either a world name or --to, not both")
@@ -47,9 +54,14 @@ def main() -> None:
         sys.exit(f"error: cannot create {base}: {exc}")
     if args.name:
         target = (base / args.name).resolve()
+    elif args.to is not None:
+        target = worlds.deploy_target(ROOT, args.to).resolve()
     else:
-        target = (args.to or (base / worlds.next_world_name(base))).resolve()
-    if target == ROOT:
+        target = (base / worlds.next_world_name(base)).resolve()
+    if not worlds.valid_name(target.name):
+        sys.exit(f"error: {target.name!r} cannot be a world name (letters, digits, "
+                 "'.', '_', '-'; not a reserved Windows name)")
+    if target == ROOT.resolve():
         sys.exit("error: refusing to deploy over the source directory")
     if target.exists():
         if not target.is_dir():

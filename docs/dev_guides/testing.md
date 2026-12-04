@@ -103,11 +103,14 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
    поднимает llama-server с `--api-key`. `--smoke` добавляет один реальный раунд в контейнере
    и проверку изоляции: без токена из контейнера должен прийти **HTTP 401** (Docker Desktop
    пробрасывает `host.docker.internal` на loopback хоста — без ключа агент обойдёт бюджет).
-2. **Мир:** `python deploy.py <name>` → `worlds/<name>` (по умолчанию `world_NNN`);
-   настройки — `worlds/<name>/cfg.json`; admin-сообщение — `world_state/admin/broadcast.json`
-   внутри мира.
-3. **Прогон:** `cd worlds/<name>; python run.py` — `run.py` запускает **текущий каталог**
-   (аргументов не принимает), поднимает compose и вызывает `scripts/runner.py`.
+2. **Мир:** `python deploy.py` → `worlds/world_NNN` (наименьший свободный номер), `python deploy.py <name>`
+   или `--to <name|путь>`; настройки — `worlds/<name>/cfg.json`; admin-сообщение —
+   `world_state/admin/broadcast.json` внутри мира. Источник снимка — текущий каталог, поэтому
+   снять копию можно и с уже развёрнутого мира.
+3. **Провижн и прогон:** `cd worlds/<name> && python setup.py` — копия настраивается под эту
+   машину (ключ, порт, ctx); затем `python run.py` запускает **текущий каталог** (аргументов не
+   принимает), поднимает compose и вызывает `scripts/runner.py`. Пропущенный setup не страшен:
+   `run.py` напечатает `[env] …` и один раз запустит установщик сам.
    В консоли и `world_state/logs/log.jsonl` события `round_start/turn/gen/tool/gov/reasoning`.
 4. **Проверить:**
    - `world_state/world.json` (раунд, статусы агентов),

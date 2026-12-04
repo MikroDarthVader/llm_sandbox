@@ -22,6 +22,27 @@ def server_ok(host: str, port: int, timeout: float = 3.0) -> bool:
         return False
 
 
+def api_status(host: str, port: int, api_key: str = "", timeout: float = 3.0) -> int:
+    """HTTP status of an authenticated GET /v1/models, or 0 when unreachable.
+
+    The status carries the whole verdict a launcher needs: 200 means the server
+    is up and the token is accepted, 401/403 means it is keyed but our token is
+    missing or stale, and 0 means nothing listens on the port.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", "/v1/models", headers=headers)
+            response = conn.getresponse()
+            response.read()
+            return response.status
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return 0
+
+
 class LLMClient:
     def __init__(self, host: str, port: int, api_key: str = ""):
         self.host, self.port = host, port

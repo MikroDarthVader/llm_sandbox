@@ -10,6 +10,10 @@ Phases: python -> docker -> llama -> model -> port -> context -> server -> smoke
     python setup.py --reset    ignore setup.json
     python setup.py --smoke    + one world round in the container (isolation check)
 
+The directory that holds setup.py is the world being provisioned: setup.json,
+venv/, resources/ and logs/ are created next to it. Run setup inside the world
+you are going to start (deploy -> setup -> run), not in a shared root.
+
 The script never makes important decisions: model, port, context and every
 download are confirmed by a human. There is deliberately no --yes.
 """
@@ -2865,6 +2869,9 @@ def phase_smoke(cache: Cache, args) -> str:
     env["CONTAINER_NAME"] = f"sbx-{target.name}"
     env["CONTAINER_IMAGE"] = IMAGE
     env["LLM_SANDBOX_DOCKER"] = docker
+    # run.py provisions a world by running setup.py; inside the smoke world that
+    # would nest a second setup run, so the launcher must not try it here.
+    env["LLM_SANDBOX_NO_SETUP"] = "1"
     log(f"L1: one round in {target}")
     rc, out = run([sys.executable, str(REPO_ROOT / "run.py")],
                   timeout=300, cwd=target, env=env)

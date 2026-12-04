@@ -8,9 +8,11 @@ in. The repository root is a valid world too - its runtime artifacts
 (world_state/) are gitignored, so running in place does not pollute the commit.
 
 Machine facts (docker binary, image, llama-server port and token) come from
-setup.json next to run.py; inside a copied world that is the copied snapshot,
-and /health is checked before anything starts, so a stale machine snapshot fails
-loudly instead of silently.
+setup.json next to run.py; inside a world that is the world's own cache. Before
+anything starts, run.py checks that the cache is not stale: the server must
+answer an authenticated /v1/models request. When it does not, run.py warns and
+runs setup.py in this directory once, so a world deployed to another machine
+provisions itself instead of failing mid-round.
 """
 import json
 import os
@@ -21,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from llm import server_ok  # noqa: E402  (stdlib-only helper, safe before the venv)
+from llm import api_status  # noqa: E402  (stdlib-only helper, safe before the venv)
 from worlds import STATE_DIR, looks_like_world  # noqa: E402
 
 DEFAULT_IMAGE = "ubuntu:22.04"
@@ -73,6 +75,65 @@ def machine_config(world: Path) -> dict:
         return {}
 
 
+def resolve_port(machine: dict, cfg: dict) -> int:
+    """Server port: launcher env first, then the world's setup.json, then cfg.json."""
+    env_port = os.environ.get("LLM_SANDBOX_LLM_PORT", "")
+    if env_port.isdigit():
+        return int(env_port)
+    return int(machine.get("port") or (cfg.get("llm") or {}).get("port") or 0)
+
+
+def environment_problem(machine: dict, port: int, api_key: str) -> str:
+    """Why this world cannot talk to llama-server, or "" when it can."""
+    if not machine:
+        return "setup.json is missing: this world was never provisioned on this machine"
+    if not port:
+        return "setup.json has no llama-server port"
+    status = api_status("127.0.0.1", port, api_key)
+    if status == 0:
+        return f"llama-server is not reachable on 127.0.0.1:{port}"
+    if status in (401, 403):
+        return ("llama-server rejects the api key from this world's setup.json "
+                "(the world predates key generation, or the key was rotated)")
+    if status != 200:
+        return f"llama-server answered HTTP {status} on /v1/models"
+    if not api_key:
+        return ("llama-server accepts requests without a token: an agent could "
+                "bypass its turn budget")
+    return ""
+
+
+def ensure_environment(target: Path, cfg: dict) -> tuple[dict, int, str]:
+    """Machine cache, port and api key; run setup.py once if the world is not ready."""
+    machine = machine_config(target)
+    port = resolve_port(machine, cfg)
+    api_key = str(machine.get("api_key") or "")
+    problem = environment_problem(machine, port, api_key)
+    if not problem:
+        return machine, port, api_key
+    print(f"[env] {problem}")
+    setup = target / "setup.py"
+    if not setup.is_file():
+        sys.exit("error: this world has no setup.py - deploy a fresh world from a "
+                 "directory that has the installer")
+    if os.environ.get("LLM_SANDBOX_NO_SETUP"):
+        sys.exit(f"error: {problem} (setup.py suppressed by LLM_SANDBOX_NO_SETUP)")
+    print("[env] running setup.py to provision this world ...", flush=True)
+    result = subprocess.run([sys.executable, str(setup)], cwd=target)
+    # setup.py contract: 0 = ready, 2 = ready with warnings, 1 = failed, 130 = interrupted.
+    if result.returncode not in (0, 2):
+        sys.exit(f"error: setup.py failed (exit {result.returncode})")
+    if result.returncode == 2:
+        print("[env] setup.py finished with warnings (exit 2); continuing")
+    machine = machine_config(target)
+    port = resolve_port(machine, cfg)
+    api_key = str(machine.get("api_key") or "")
+    problem = environment_problem(machine, port, api_key)
+    if problem:
+        sys.exit(f"error: this world is still not provisioned: {problem}")
+    return machine, port, api_key
+
+
 def main() -> int:
     if len(sys.argv) > 1:
         sys.exit("error: run.py takes no arguments - cd into a world and run it there")
@@ -83,16 +144,9 @@ def main() -> int:
             sys.exit(f"error: missing {path}")
     cfg = load_json(target / "cfg.json", "cfg.json")
 
-    machine = machine_config(target)
+    machine, port, api_key = ensure_environment(target, cfg)
     docker = os.environ.get("LLM_SANDBOX_DOCKER") or str(machine.get("docker") or "docker")
     image = str(machine.get("image") or DEFAULT_IMAGE)
-    env_port = os.environ.get("LLM_SANDBOX_LLM_PORT", "")
-    port = int(env_port) if env_port.isdigit() else int(
-        machine.get("port") or (cfg.get("llm") or {}).get("port") or 0)
-    if port and not server_ok("127.0.0.1", port):
-        sys.exit(f"error: llama-server is not reachable on 127.0.0.1:{port} - "
-                 "run 'python setup.py' first")
-    api_key = str(machine.get("api_key") or "")
 
     # One directory for everything the world produces: round log, agent memory,
     # world.json, chats, gov, broadcast and the container bind mount.

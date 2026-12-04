@@ -7,6 +7,7 @@ cwd-only run contract, the one-writer lock and machine config precedence.
 """
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest import mock
@@ -54,6 +55,8 @@ check("manifest: the manifest ships every subsystem module",
       <= set(items))
 check("manifest: prompts and the compose file travel with a world",
       {"prompts/base_system.md", "docker-compose.yml"} <= set(items))
+check("manifest: the installer travels with a world, so deploy->setup works",
+      "setup.py" in items)
 
 empty = workdir("empty")
 try:
@@ -89,13 +92,16 @@ check("names: ordinary names pass",
 check("names: separators and reserved names are refused",
       not worlds.valid_name("../escape") and not worlds.valid_name("my world")
       and not worlds.valid_name("CON") and not worlds.valid_name(""))
-check("names: next name skips used numbers",
+check("names: next name starts at world_001",
       worlds.next_world_name(make_repo([]) / "worlds") == "world_001")
 base = workdir("names") / "worlds"
 (base / "world_002").mkdir(parents=True)
 (base / "world_007").mkdir()
-check("names: next name continues the highest number",
-      worlds.next_world_name(base) == "world_008")
+check("names: the smallest free number wins over the gap",
+      worlds.next_world_name(base) == "world_001", worlds.next_world_name(base))
+(base / "world_001").mkdir()
+check("names: the next gap is taken, not the highest number + 1",
+      worlds.next_world_name(base) == "world_003", worlds.next_world_name(base))
 check("paths: inside the repo is relative, outside stays absolute",
       worlds.display(Path("D:/repo"), Path("D:/repo/worlds/w")) == "worlds/w"
       and worlds.display(Path("D:/repo"), Path("D:/elsewhere"))
@@ -165,6 +171,28 @@ with mock.patch.object(sys, "argv", ["deploy.py", "alpha", "--to", str(external)
         both = True
 check("deploy: name and --to together are refused", both)
 
+with mock.patch.object(sys, "argv", ["deploy.py", "--to", "beta"]), quiet():
+    module.main()
+check("deploy: --to a bare name lands under worlds/",
+      (repo / "worlds" / "beta" / "cfg.json").is_file())
+
+empty_target = workdir("empty-target") / "gamma"
+empty_target.mkdir(parents=True)
+with mock.patch.object(sys, "argv", ["deploy.py", "--to", str(empty_target)]), quiet():
+    module.main()
+check("deploy: --to accepts an existing empty directory",
+      (empty_target / "cfg.json").is_file())
+
+with mock.patch.object(sys, "argv",
+                       ["deploy.py", "--to", str(workdir("bad") / "bad name")]):
+    try:
+        with quiet():
+            module.main()
+        bad_path = False
+    except SystemExit:
+        bad_path = True
+check("deploy: the last path component must be a world name", bad_path)
+
 # --- run.py: cwd-only world, machine config, lock -----------------------
 plain = workdir("plain")
 with chdir(plain):
@@ -212,6 +240,88 @@ check("lock: a second writer is refused", second)
 lock.unlink()
 check("lock: the lock is released",
       worlds_run.acquire_lock(lock_world).is_file())
+
+# --- run.py: environment preflight and self-provisioning -----------------
+def probe(machine, port, key, status):
+    with mock.patch.object(worlds_run, "api_status", return_value=status):
+        return worlds_run.environment_problem(machine, port, key)
+
+
+check("env: a missing setup.json asks for provisioning",
+      "setup.json" in probe({}, 8090, "", 200))
+check("env: a cache without a port is a problem",
+      "port" in probe({"port": 0}, 0, "", 200))
+check("env: a dead server is named",
+      "not reachable" in probe({"port": 8090}, 8090, "k", 0))
+check("env: a rejected key is named",
+      "api key" in probe({"port": 8090, "api_key": "k"}, 8090, "k", 401))
+check("env: an open server is reported as an isolation hole",
+      "token" in probe({"port": 8090}, 8090, "", 200))
+check("env: other HTTP failures are named",
+      "HTTP 500" in probe({"port": 8090, "api_key": "k"}, 8090, "k", 500))
+check("env: a keyed server with the right key is ready",
+      probe({"port": 8090, "api_key": "k"}, 8090, "k", 200) == "")
+
+env_world = workdir("env-world")
+(env_world / "setup.py").write_text("# installer\n", encoding="utf-8")
+cfg_min = {"llm": {"port": 8090}}
+ready = {"port": 8090, "api_key": "k"}
+with mock.patch.object(worlds_run, "machine_config", return_value=ready), \
+        mock.patch.object(worlds_run, "api_status", return_value=200):
+    machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
+check("env: a provisioned world starts without setup",
+      (port, key) == (8090, "k"), (port, key))
+
+provisioned = {"port": 8090, "api_key": "fresh"}
+with mock.patch.object(worlds_run, "machine_config",
+                       side_effect=[{"port": 8090}, provisioned]), \
+        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200]), \
+        mock.patch.object(worlds_run.subprocess, "run",
+                          return_value=mock.Mock(returncode=0)) as setup_run, quiet():
+    machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
+check("env: a stale world runs setup.py in place and re-reads the cache",
+      (port, key) == (8090, "fresh") and setup_run.call_count == 1,
+      (port, key, setup_run.call_count))
+check("env: setup.py is started in the world directory",
+      setup_run.call_args.kwargs.get("cwd") == env_world, setup_run.call_args)
+
+with mock.patch.object(worlds_run, "machine_config", return_value={"port": 8090}), \
+        mock.patch.object(worlds_run, "api_status", return_value=0), \
+        mock.patch.object(worlds_run.subprocess, "run",
+                          return_value=mock.Mock(returncode=1)), quiet():
+    try:
+        worlds_run.ensure_environment(env_world, cfg_min)
+        failed_setup = False
+    except SystemExit:
+        failed_setup = True
+check("env: a failing setup.py stops the launch", failed_setup)
+
+with mock.patch.object(worlds_run, "machine_config",
+                       side_effect=[{"port": 8090}, provisioned]), \
+        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200]), \
+        mock.patch.object(worlds_run.subprocess, "run",
+                          return_value=mock.Mock(returncode=2)), quiet():
+    machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
+check("env: setup warnings (exit 2) do not stop the launch",
+      (port, key) == (8090, "fresh"), (port, key))
+
+no_setup = workdir("no-setup")
+with mock.patch.object(worlds_run, "machine_config", return_value={}), quiet():
+    try:
+        worlds_run.ensure_environment(no_setup, cfg_min)
+        no_installer = False
+    except SystemExit:
+        no_installer = True
+check("env: a world without setup.py points at a fresh deploy", no_installer)
+
+with mock.patch.object(worlds_run, "machine_config", return_value={}), \
+        mock.patch.dict(os.environ, {"LLM_SANDBOX_NO_SETUP": "1"}), quiet():
+    try:
+        worlds_run.ensure_environment(env_world, cfg_min)
+        suppressed = False
+    except SystemExit:
+        suppressed = True
+check("env: LLM_SANDBOX_NO_SETUP suppresses the nested setup", suppressed)
 
 # --- the shipped run.py uses the shared layout --------------------------
 run_source = (ROOT / "run.py").read_text(encoding="utf-8")
