@@ -23,4 +23,4 @@ services:
       - SETGID          # maintainer scripts dropping to a group
       - SETUID          # maintainer scripts dropping to a user
     volumes:
-      - ./fs:/root
+      - ./world_state/fs:/root

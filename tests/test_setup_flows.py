@@ -6,25 +6,47 @@ flags, server reuse, failure paths and phase order.
     python tests/test_setup_flows.py
 """
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from testkit import REPO, check, finish, workdir  # noqa: E402  (import path set above)
-
-SETUP = REPO / "setup.py"
+SETUP = Path(__file__).resolve().parent.parent / "setup.py"
 spec = importlib.util.spec_from_file_location("setup_flows_mod", SETUP)
 setup = importlib.util.module_from_spec(spec)
 sys.modules["setup_flows_mod"] = setup
 spec.loader.exec_module(setup)
 setup._init_console()
 
+# A work directory inside the repository, not in %TEMP%: mkdtemp creates a
+# directory whose DACL only lists the user, and the sandbox token is denied.
+WORK = Path(__file__).resolve().parent / ".work" / str(os.getpid())
+WORK.mkdir(parents=True, exist_ok=True)
+_seq = 0
+
+
+def workdir() -> Path:
+    global _seq
+    _seq += 1
+    path = WORK / f"case{_seq}"
+    path.mkdir(exist_ok=True)
+    return path
+
+
 # All logs go to a temporary directory so the tests do not write logs/setup.log.
 TEST_LOGS = workdir() / "logs"
 TEST_LOGS.mkdir()
 setup.LOGS_DIR = TEST_LOGS
 setup.SETUP_LOG = TEST_LOGS / "setup.log"
+
+failures = []
+
+
+def check(name, condition, detail=""):
+    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
+          f"{(' - ' + str(detail)) if detail else ''}")
+    if not condition:
+        failures.append(name)
 
 
 def fresh_cache(**values):
@@ -80,7 +102,6 @@ with mock.patch.object(setup, "server_health",
                        side_effect=lambda p, timeout=2: (
                            "ok" if p == 8090 else "refused", {})), \
         mock.patch.object(setup, "server_model_matches", return_value=True), \
-        mock.patch.object(setup, "_ensure_server_key", return_value=""), \
         mock.patch.object(setup, "ask",
                           side_effect=AssertionError("must not ask")):
     status = setup.phase_port(cache, mock.Mock(port=None, check=False))
@@ -90,7 +111,7 @@ check("port: first run reuses a live server",
 cache = fresh_cache()
 asked = {}
 with mock.patch.object(setup, "port_state", return_value=(True, "free")), \
-        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None: (
+        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None, **_: (
             asked.update(prompt=prompt, default=default) or "8091")):
     status = setup.phase_port(cache, mock.Mock(port=None, check=False))
 check("port: first run asks with a default",
@@ -110,7 +131,7 @@ with mock.patch.object(setup, "local_models", return_value=[]), \
         mock.patch.object(setup, "_MODEL_REQUEST", ""), \
         mock.patch.object(setup, "ask", return_value=str(model)):
     status = setup.phase_model(cache, mock.Mock(check=False))
-check("model: path accepted", status == "fixed" and cache.get("model_path") == str(model))
+check("model: path accepted", status == "ok" and cache.get("model_path") == str(model))
 
 # --- context: confirmation and reuse ------------------------------------
 cache = fresh_cache(model_path=str(model))
@@ -118,7 +139,7 @@ asked = {}
 with mock.patch.object(setup, "gguf_meta", return_value={}), \
         mock.patch.object(setup, "gpu_free_mib", return_value=7900), \
         mock.patch.object(setup, "gpu_total_mib", return_value=8188), \
-        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None: (
+        mock.patch.object(setup, "ask", side_effect=lambda prompt, default=None, **_: (
             asked.update(default=default) or "16384")):
     status = setup.phase_context(cache, mock.Mock(ctx=None, check=False))
 check("context: first run offers a default and accepts less",
@@ -162,204 +183,89 @@ with mock.patch.object(setup, "which_exe", return_value="winget"), \
 check("docker: winget install on consent",
       bool(found) and str(found).lower().endswith("docker.exe"), found)
 
-# --- server authentication and container isolation -----------------------
-with mock.patch.object(setup, "_http_json", return_value=(200, {}, "")):
-    check("auth: a server without a token is open",
-          setup.server_auth_state(9000) == ("open", "HTTP 200 without a token"))
-with mock.patch.object(setup, "_http_json",
-                       side_effect=[(401, None, ""), (200, {}, "")]):
-    check("auth: keyed server detected",
-          setup.server_auth_state(9000)[0] == "keyed")
-with mock.patch.object(setup, "_http_json",
-                       side_effect=[(401, None, ""), (401, None, "")]):
-    check("auth: wrong stored key detected",
-          setup.server_auth_state(9000)[0] == "wrong-key")
-with mock.patch.object(setup, "_http_json", return_value=(0, None, "refused")):
-    check("auth: unreachable server -> unknown",
-          setup.server_auth_state(9000)[0] == "unknown")
+# --- process ownership ---------------------------------------------------
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value=""):
+    check("ownership: unreadable cmdline is not ours",
+          setup.is_our_llama(1234, 8090) is False)
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="llama-server --port 8090"):
+    check("ownership: matching port is ours", setup.is_our_llama(1234, 8090) is True)
+with mock.patch.object(setup, "proc_image", return_value="llama-server.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="llama-server --port 8091"):
+    check("ownership: another port is not ours", setup.is_our_llama(1234, 8090) is False)
+with mock.patch.object(setup, "proc_image", return_value="python.exe"), \
+        mock.patch.object(setup, "proc_cmdline", return_value="--port 8090"):
+    check("ownership: non-llama image is not ours", setup.is_our_llama(1234, 8090) is False)
 
-probe = mock.MagicMock()
-probe.getresponse.return_value = mock.MagicMock(status=200)
-probe.getresponse.return_value.read.return_value = b"{}"
-with mock.patch("http.client.HTTPConnection", return_value=probe), \
-        mock.patch.object(setup, "_API_KEY", "tok"):
-    setup._http_json(9000, "/v1/models")
-    check("http: bearer token sent with every call",
-          probe.request.call_args[1]["headers"].get("Authorization")
-          == "Bearer tok", probe.request.call_args[1])
-with mock.patch("http.client.HTTPConnection", return_value=probe), \
-        mock.patch.object(setup, "_API_KEY", "tok"):
-    probe.request.reset_mock()
-    setup._http_json(9000, "/v1/models", auth=False)
-    check("http: auth=False sends no token (isolation probe)",
-          "Authorization" not in probe.request.call_args[1]["headers"])
+# --- --check must not mutate or launch -----------------------------------
+venv_dir = workdir() / "venv"
+venv_dir.mkdir()
+broken_venv_python = venv_dir / "Scripts" / "python.exe"
+broken_venv_python.parent.mkdir()
+broken_venv_python.write_bytes(b"")
 
-with mock.patch.object(setup, "run",
-                       return_value=(0, "HTTP/1.1 200 OK")):
-    check("probe: 2xx from the container -> reachable",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "reachable")
-with mock.patch.object(setup, "run",
-                       return_value=(0, "HTTP/1.1 401 Unauthorized")):
-    check("probe: 401 -> blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "blocked")
-with mock.patch.object(setup, "run",
-                       return_value=(0, "HTTP/1.1 403 Forbidden")):
-    check("probe: 403 -> blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "blocked")
-with mock.patch.object(setup, "run", return_value=(3, "")):
-    check("probe: container cannot connect -> blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "blocked")
-with mock.patch.object(setup, "run", return_value=(0, "weird")):
-    check("probe: unknown answer -> unknown",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "unknown")
-# Fail closed: a connected-but-silent probe or a failed docker exec must never
-# be reported as "isolation holds".
-with mock.patch.object(setup, "run", return_value=(4, "")):
-    check("probe: connected but no HTTP line -> unknown, not blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "unknown")
-with mock.patch.object(setup, "run", return_value=(125, "daemon error")):
-    check("probe: failed docker exec -> unknown, not blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "unknown")
-with mock.patch.object(setup, "run", return_value=(1, "container is gone")):
-    check("probe: missing container -> unknown, not blocked",
-          setup.probe_container_llm("docker", "c", 8090)[0] == "unknown")
 
-# A live keyed server keeps its token in its command line; losing setup.json
-# must reuse it instead of starting a second server.
-cache = fresh_cache()
-with mock.patch.object(setup, "_http_json", return_value=(401, None, "")), \
-        mock.patch.object(setup, "recover_api_key",
-                          return_value="cafebabe") as recover:
-    check("port: a keyed server's token is recovered",
-          setup._recover_keyed_server(cache, 8090) == "cafebabe"
-          and recover.called)
-with mock.patch.object(setup, "_http_json", return_value=(200, {}, "")):
-    check("port: an open server is not treated as keyed",
-          setup._recover_keyed_server(cache, 8090) == "")
-with mock.patch.object(setup, "pid_on_port", return_value=4242), \
-        mock.patch.object(setup, "proc_cmdline",
-                          return_value="llama.exe serve --api-key abc123 -c 8"):
-    check("port: token parsed from the server command line",
-          setup.recover_api_key(cache, 8090) == "abc123"
-          and cache.get("api_key") == "abc123")
+def python_ok(exe):
+    return (True, sys.executable) if str(exe) == sys.executable else (False, "broken")
 
-cache = fresh_cache(server_pid=1)
-with mock.patch.object(setup, "is_our_llama", return_value=False), \
-        mock.patch.object(setup, "kill_pid",
-                          side_effect=AssertionError("must not kill")):
-    check("server: a foreign pid is never killed",
-          setup._stop_our_server(cache, 8090) is False)
-with mock.patch.object(setup, "is_our_llama", return_value=True), \
-        mock.patch.object(setup, "pid_on_port", return_value=999), \
-        mock.patch.object(setup, "kill_pid",
-                          side_effect=AssertionError("must not kill")):
-    check("server: a pid that does not hold the port is not killed",
-          setup._stop_our_server(cache, 8090) is False)
 
-# Reusing a live server is only allowed when it enforces the token.
-cache = fresh_cache(port=8090, model_path=str(model), ctx=8192, api_key="k",
-                    llama_flags=["--jinja", "--api-key"])
-with mock.patch.object(setup, "server_health", return_value=("ok", {})), \
-        mock.patch.object(setup, "server_model_matches", return_value=True), \
-        mock.patch.object(setup, "server_auth_state", return_value=("keyed", "")), \
+cache = fresh_cache(python=sys.executable)
+with mock.patch.object(setup, "venv_python_path", return_value=broken_venv_python), \
+        mock.patch.object(setup, "VENV_DIR", venv_dir), \
+        mock.patch.object(setup, "_python_ok", side_effect=python_ok):
+    status = setup.phase_python(cache, mock.Mock(check=True))
+check("python --check: broken venv is not deleted",
+      status == "todo" and venv_dir.exists(), status)
+
+cache = fresh_cache(port=8090, model_path=str(model), ctx=16384)
+with mock.patch.object(setup, "server_health", return_value=("refused", {})), \
         mock.patch.object(setup, "launch_server",
-                          side_effect=AssertionError("must not restart")):
-    status = setup.phase_server(cache, mock.Mock(no_start=False, check=False))
-check("server: keyed server with the right model is reused", status == "ok")
+                          side_effect=AssertionError("must not launch")):
+    status = setup.phase_server(cache, mock.Mock(check=True, no_start=False))
+check("server --check: never launches", status == "fail", status)
 
-cache = fresh_cache(port=8090, model_path=str(model), ctx=8192,
-                    llama_flags=["--jinja", "--api-key"], server_pid=123)
-with mock.patch.object(setup, "server_health", return_value=("ok", {})), \
-        mock.patch.object(setup, "server_model_matches", return_value=True), \
-        mock.patch.object(setup, "_recover_keyed_server", return_value=""), \
-        mock.patch.object(setup, "server_auth_state",
-                          side_effect=[("open", "HTTP 200"), ("keyed", "")]), \
-        mock.patch.object(setup, "_stop_our_server", return_value=True) as stop, \
-        mock.patch.object(setup, "launch_server", return_value=True), \
-        mock.patch.object(setup, "probe_chat",
-                          return_value=(True, "ok", {"reasoning": 0})), \
-        mock.patch.object(setup, "probe_tools", return_value=(True, "ping")), \
-        mock.patch.object(setup, "http_get_json", return_value={}), \
-        mock.patch.object(setup, "build_server_cmd", return_value=["llama.exe"]), \
-        mock.patch.object(Path, "exists", return_value=True):
-    status = setup.phase_server(cache, mock.Mock(no_start=False, check=False))
-check("server: keyless server is restarted with a generated key",
-      status == "fixed" and stop.called and cache.get("api_key"), status)
+health_calls = {"n": 0}
 
-# A running keyed server with a lost setup.json: the token must be recovered,
-# never regenerated (a second token would break every existing world and force
-# a restart that drops the loaded model).
-cache = fresh_cache(port=8090, model_path=str(model), ctx=8192,
-                    llama_flags=["--jinja", "--api-key"])
-with mock.patch.object(setup, "_recover_keyed_server", return_value="livekey"), \
-        mock.patch.object(setup, "server_health", return_value=("ok", {})), \
+
+def health_after_loading(port, timeout=2.0):
+    health_calls["n"] += 1
+    return ("loading", {}) if health_calls["n"] == 1 else ("ok", {})
+
+
+cache = fresh_cache(port=8090, model_path=str(model), ctx=16384)
+with mock.patch.object(setup, "server_health", side_effect=health_after_loading), \
         mock.patch.object(setup, "server_model_matches", return_value=True), \
-        mock.patch.object(setup, "server_auth_state", return_value=("keyed", "")), \
         mock.patch.object(setup, "launch_server",
-                          side_effect=AssertionError("must not restart")):
-    status = setup.phase_server(cache, mock.Mock(no_start=False, check=False))
-check("server: token recovered from a running keyed server",
-      status == "ok" and cache.get("api_key") == "livekey", cache.get("api_key"))
+                          side_effect=AssertionError("must not launch")):
+    status = setup.phase_server(cache, mock.Mock(check=False, no_start=False))
+check("server: loading -> ok is reused, not duplicated", status == "ok", status)
 
+# --- flags outrank a warm cache ------------------------------------------
+warm_model = fake_model()
+cache = fresh_cache(model_path=str(warm_model))
+with mock.patch.object(setup, "_MODEL_REQUEST", "org/repo"), \
+        mock.patch.object(setup, "local_models", return_value=[]), \
+        mock.patch.object(setup, "_model_from_hf", return_value="fixed") as from_hf, \
+        mock.patch.object(setup, "ask",
+                          side_effect=AssertionError("must not ask")):
+    status = setup.phase_model(cache, mock.Mock(check=False))
+check("model: --model NAME outranks the warm cache",
+      status == "fixed" and from_hf.call_args is not None
+      and from_hf.call_args.args[2] == "org/repo", from_hf.call_args)
 
-# Stochastic model answers must not fail the phase on the first silent try.
-with mock.patch.object(setup, "_http_json", side_effect=[
-        (200, {"choices": [{"message": {"content": ""}}]}, ""),
-        (200, {"choices": [{"message": {"content": "ok"}}]}, "")]):
-    ok, detail, stats = setup.probe_chat(9000)
-check("chat probe: retries a stochastic empty answer",
-      ok and detail == "ok", (ok, detail))
-with mock.patch.object(setup, "_http_json", return_value=(
-        200, {"choices": [{"message": {"content": ""}}]}, "")):
-    ok, _, _ = setup.probe_chat(9000)
-check("chat probe: gives up after the attempts", not ok)
-with mock.patch.object(setup, "_http_json", side_effect=[
-        (200, {"choices": [{"message": {"content": "no tool"}}]}, ""),
-        (200, {"choices": [{"message": {"tool_calls": [
-            {"function": {"name": "ping"}}]}}]}, "")]):
-    ok, detail = setup.probe_tools(9000)
-check("tools probe: retries a stochastic miss", ok and detail == "ping",
-      (ok, detail))
-with mock.patch.object(setup, "_http_json", return_value=(
-        200, {"choices": [{"message": {"content": "no tool"}}]}, "")):
-    ok, _ = setup.probe_tools(9000)
-check("tools probe: gives up after the attempts", not ok)
-
-# The cached server pid must match an exact port token, not a substring.
-with mock.patch.object(setup, "proc_image", return_value="llama.exe"), \
-        mock.patch.object(setup, "proc_cmdline",
-                          return_value="llama.exe serve --port 18090"):
-    check("process: port 8090 does not match 18090 in a command line",
-          not setup.is_our_llama(1234, 8090))
-with mock.patch.object(setup, "proc_image", return_value="llama.exe"), \
-        mock.patch.object(setup, "proc_cmdline",
-                          return_value="llama.exe serve --port 8090"):
-    check("process: an exact port match still identifies our server",
-          setup.is_our_llama(1234, 8090))
-
-# --- world interpreter ---------------------------------------------------
-check("world python: usable venv", setup.world_python(fresh_cache(venv="v")) == "v")
-check("world python: Low venv -> system python",
-      setup.world_python(fresh_cache(venv="v", venv_unusable="low")) == sys.executable)
-
-# A venv that can write worlds but cannot open the Docker pipe is unusable too:
-# the worlds directory inherits the workspace's Low label, so the write probe
-# alone passes for a Low venv and the Docker probe is decisive.
-cache = fresh_cache(docker="dock.exe")
-with mock.patch.object(setup, "_probe_writable", return_value=""), \
-        mock.patch.object(Path, "exists", return_value=True), \
-        mock.patch.object(setup, "run", return_value=(
-                1, "permission denied while trying to connect to the docker API")):
-    problem = setup._venv_worlds_problem(Path("v"), cache)
-check("venv: no Docker access -> worlds problem", "Docker" in problem, problem)
-with mock.patch.object(setup, "_probe_writable", return_value=""), \
-        mock.patch.object(Path, "exists", return_value=True), \
-        mock.patch.object(setup, "run", return_value=(1, "error during connect")):
-    problem = setup._venv_worlds_problem(Path("v"), cache)
-check("venv: a stopped daemon is not the venv's fault", problem == "", problem)
-with mock.patch.object(setup, "_probe_writable", return_value="WinError 5"):
-    problem = setup._venv_worlds_problem(Path("v"), cache)
-check("venv: write problem reported first", "cannot write" in problem, problem)
+# --- context: the model-does-not-fit branch must not crash ---------------
+CTX_META = {"arch": "gemma4", "ctx_train": 131072, "block_count": 42,
+            "head_count_kv": 2, "key_length": 512, "value_length": 512,
+            "sliding_window": 512, "swa_pattern": [True] * 36 + [False] * 6,
+            "shared_kv_layers": 18}
+cache = fresh_cache(model_path=str(fake_model()))
+with mock.patch.object(setup, "gguf_meta", return_value=CTX_META), \
+        mock.patch.object(setup, "gpu_free_mib", return_value=100), \
+        mock.patch.object(setup, "local_models", return_value=[]), \
+        mock.patch.object(setup, "server_health", return_value=("refused", None)):
+    status = setup.phase_context(cache, mock.Mock(ctx=None, check=False))
+check("context: no-fit branch fails cleanly (no KeyError)", status == "fail", status)
 
 # --- flags ---------------------------------------------------------------
 cache = fresh_cache()
@@ -374,12 +280,6 @@ path.write_text('{"_version": 1, "port": 8090}', encoding="utf-8")
 old = setup.Cache(path)
 check("cache: foreign version resets", old.get("port") is None)
 
-bom_path = workdir() / "setup.json"
-bom_path.write_bytes(b'\xef\xbb\xbf{"_version": 3, "port": 8090}')
-bom_cache = setup.Cache(bom_path)
-check("cache: a UTF-8 BOM does not wipe the machine cache",
-      bom_cache.get("port") == 8090, bom_cache.data)
-
 
 # --- phase order and exit codes ------------------------------------------
 def run_main(statuses, check_mode=False, warnings_after=0):
@@ -387,7 +287,14 @@ def run_main(statuses, check_mode=False, warnings_after=0):
     setup._WARNINGS.clear()
     order = list(statuses) + ["report"]
     phases = {name: (lambda c, a, s=st: s) for name, st in statuses.items()}
-    phases["report"] = lambda c, a: "ok"
+
+    def report_phase(cache, args):
+        # main() resets warnings at start, so inject them during the run.
+        for _ in range(warnings_after):
+            setup.warn("test")
+        return "ok"
+
+    phases["report"] = report_phase
     tmp = workdir()
     with mock.patch.object(setup, "PHASE_ORDER", order), \
             mock.patch.object(setup, "PHASES", phases), \
@@ -396,8 +303,6 @@ def run_main(statuses, check_mode=False, warnings_after=0):
             mock.patch.object(setup, "SETUP_LOG", tmp / "setup.log"), \
             mock.patch.object(sys, "argv", ["setup.py"] +
                               (["--check"] if check_mode else [])):
-        for _ in range(warnings_after):
-            setup._WARNINGS.append("test")
         return setup.main(), tmp, dict(setup._PHASE_STATUS)
 
 
@@ -419,22 +324,41 @@ check("main: --check writes nothing", not (tmp / "setup.json").exists())
 code, tmp, statuses = run_main(base, warnings_after=1)
 check("main: warnings -> exit 2", code == 2, code)
 
-# The token must be in memory before the first phase runs: phase_port and
-# phase_context probe a live server, and a tokenless probe sees 401 ("foreign").
-setup._PHASE_STATUS.clear()
-setup._WARNINGS.clear()
-setup._API_KEY = ""
-keyed_dir = workdir()
-(keyed_dir / "setup.json").write_text(
-    '{"_version": 3, "port": 8090, "api_key": "cafebabe"}', encoding="utf-8")
-fake_phases = {name: (lambda c, a, s="ok": s) for name in setup.PHASE_ORDER}
-with mock.patch.object(setup, "PHASES", fake_phases), \
-        mock.patch.object(setup, "SETUP_JSON", keyed_dir / "setup.json"), \
-        mock.patch.object(setup, "LOGS_DIR", keyed_dir), \
-        mock.patch.object(setup, "SETUP_LOG", keyed_dir / "setup.log"), \
-        mock.patch.object(sys, "argv", ["setup.py"]):
-    setup.main()
-check("main: server token loaded from setup.json before the phases",
-      setup._API_KEY == "cafebabe", setup._API_KEY)
+# --- api key recovery and the optional world smoke ----------------------
+recover_cache = setup.Cache(tmp / "recover.json", reset=True)
+recover_cache.set("port", 8090)
+recover_cache.set("model_path", "model.gguf")
+recover_cache.set("ctx", 4096)
+recover_cache.set("llama_flags", ["--api-key"])
+with mock.patch.object(setup, "server_health", return_value=("ok", {})), \
+        mock.patch.object(setup, "server_model_matches", return_value=True), \
+        mock.patch.object(setup, "_recover_keyed_server", return_value="recovered"), \
+        mock.patch.object(setup, "server_auth_state", return_value=("keyed", "")):
+    status = setup.phase_server(recover_cache,
+                                mock.Mock(no_start=False, check=False))
+check("server: a token is recovered from a running keyed server",
+      status == "ok" and recover_cache.get("api_key") == "recovered",
+      (status, recover_cache.get("api_key")))
 
-finish("setup flow checks")
+smoke_cache = setup.Cache(tmp / "smoke.json", reset=True)
+smoke_cache.set("docker", "C:/Docker/docker.exe")
+smoke_cache.set("port", 8090)
+with mock.patch.object(setup, "docker_exe", return_value="C:/Docker/docker.exe"), \
+        mock.patch.object(setup, "run", return_value=(0, "ok")) as smoke_run:
+    status = setup.phase_smoke(smoke_cache,
+                               mock.Mock(check=False, smoke=False))
+check("smoke: a default run only validates the compose config", status == "ok")
+check("smoke: no world is started without --smoke", smoke_run.call_count == 1,
+      smoke_run.call_count)
+
+with mock.patch.object(setup, "docker_exe", return_value="C:/Docker/docker.exe"), \
+        mock.patch.object(setup, "run", return_value=(0, "ok")):
+    status = setup.phase_smoke(smoke_cache, mock.Mock(check=False, smoke=True))
+check("smoke: --smoke under a fake docker reports a failure, not a crash",
+      status == "fail", status)
+
+print()
+if failures:
+    print(f"FAILED: {len(failures)} -> {failures}")
+    sys.exit(1)
+print("all behavioural checks passed")

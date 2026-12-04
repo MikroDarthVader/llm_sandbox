@@ -1,23 +1,34 @@
-checkpoints/
+# runtime worlds of the sandbox
 worlds/
-/fs/
-/state/
+
+# runtime artifacts when the repository root itself runs as a world
+/world_state/
+
+# legacy numbered snapshots (pre-refactor)
+checkpoints/
+
+# python
 __pycache__/
 *.pyc
+
+# machine cache written by setup.py, never committed
+setup.json
+setup.json.tmp
+
+# downloaded/installed resources (portable llama.cpp, models, venv)
+resources/
+models/
+llama.cpp/
 kv/
 long.txt
 Modelfile
-
-# машинный кеш сетапа и загруженные артефакты
-setup.json
-setup.json.tmp
-models/
-logs/
 venv/
-llama.cpp/
+logs/
+
+# test working dirs and scratch files
+tests/.work/
 .test_tmp/
 .test_tmp_*/
 .tmp/
-# оставлены ошибочными смоуками через tempfile.mkdtemp: DACL не даёт их удалить
 .smoke_*/
 smoke_sqlite.db

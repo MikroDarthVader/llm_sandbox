@@ -1,292 +1,227 @@
-"""Behavioural checks for deploy.py and run.py: named worlds instead of numbers.
+"""Offline checks for the world layout: manifest, deploy.py and run.py.
 
-Pure filesystem: docker and the world runner are never started.
+No Docker, no network, no model: copy rules, naming, atomic deploy, the
+cwd-only run contract, the one-writer lock and machine config precedence.
 
     python tests/test_worlds.py
 """
-import contextlib
 import importlib.util
-import io
 import json
 import sys
 from pathlib import Path
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from testkit import REPO, check, chdir, finish, workdir  # noqa: E402  (import path set above)
+
+from testkit import chdir, check, finish, quiet, workdir  # noqa: E402
+
+import deploy  # noqa: E402
+import run as worlds_run  # noqa: E402
+import worlds  # noqa: E402
 
 
-def load(name, filename):
-    spec = importlib.util.spec_from_file_location(name, REPO / filename)
+def fresh_deploy(repo: Path):
+    """Reload deploy.py against a fake repository root."""
+    spec = importlib.util.spec_from_file_location("deploy_under_test", ROOT / "deploy.py")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+    module.ROOT = repo
     spec.loader.exec_module(module)
+    module.ROOT = repo
     return module
 
 
-deploy = load("worlds_deploy_mod", "deploy.py")
-run = load("worlds_run_mod", "run.py")
-
-
-def snippet(out, lines=2):
-    return " | ".join(out.strip().splitlines()[:lines])
-
-
-def invoke(module, root, argv):
-    """Run module.main() with ROOT patched; return (exit code, stdout)."""
-    out = io.StringIO()
-    with mock.patch.object(module, "ROOT", root), \
-            mock.patch.object(sys, "argv", [f"{module.__name__}.py", *argv]), \
-            contextlib.redirect_stdout(out), \
-            contextlib.redirect_stderr(io.StringIO()):
-        try:
-            code = module.main()
-        except SystemExit as exc:
-            code = exc.code
-    return (0 if code is None else code), out.getvalue()
-
-
-# --- deploy fixtures ------------------------------------------------------
-DEPLOY_FILES = {
-    "deploy.py": "print('deploy')\n",
-    "run.py": "print('run')\n",
-    "cfg.json": "{}\n",
-    "docker-compose.yml": "services: {}\n",
-    "scripts/runner.py": "print('runner')\n",
-    "prompts/base_system.md": "system\n",
-}
-
-
-def make_repo(files=DEPLOY_FILES, include=None):
-    repo = workdir() / "repo"
-    repo.mkdir()
-    for rel, text in files.items():
-        path = repo / rel
+def make_repo(manifest_items):
+    repo = workdir("repo")
+    (repo / "manifest.json").write_text(
+        json.dumps({"include": manifest_items}), encoding="utf-8")
+    for relative in manifest_items:
+        path = repo / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-    include = sorted(files) if include is None else include
-    (repo / "manifest.json").write_text(json.dumps({"include": include}),
-                                        encoding="utf-8")
+        path.write_text(f"# {relative}\n", encoding="utf-8")
     return repo
 
 
-def make_world(path, runner=True, cfg=True, compose=True, image="test:1"):
-    path = Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    if runner:
-        (path / "scripts").mkdir(exist_ok=True)
-        (path / "scripts" / "runner.py").write_text("print('runner')\n",
-                                                    encoding="utf-8")
-    if cfg:
-        data = {} if image is None else {"container": {"image": image}}
-        (path / "cfg.json").write_text(json.dumps(data), encoding="utf-8")
-    if compose:
-        (path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
-    return path
+# --- manifest ------------------------------------------------------------
+items = worlds.load_manifest(ROOT)
+check("manifest: the real repository manifest lists the runner",
+      "scripts/runner.py" in items, items)
+check("manifest: the manifest ships every subsystem module",
+      {"scripts/social.py", "scripts/gov.py", "scripts/status.py",
+       "scripts/stateio.py", "scripts/context.py", "scripts/worlds.py"}
+      <= set(items))
+check("manifest: prompts and the compose file travel with a world",
+      {"prompts/base_system.md", "docker-compose.yml"} <= set(items))
 
+empty = workdir("empty")
+try:
+    worlds.load_manifest(empty)
+    manifest_error = False
+except worlds.ManifestError:
+    manifest_error = True
+check("manifest: a missing manifest is a clear error", manifest_error)
+(empty / "manifest.json").write_text('{"include": []}', encoding="utf-8")
+try:
+    worlds.load_manifest(empty)
+    empty_error = False
+except worlds.ManifestError:
+    empty_error = True
+check("manifest: an empty include list is rejected", empty_error)
 
-# --- deploy: automatic names ---------------------------------------------
-repo = make_repo(include=sorted(DEPLOY_FILES) + ["scripts/core.py", "prompts/genesis.md"])
-code, out = invoke(deploy, repo, [])
-world1 = repo / "worlds" / "world_001"
-check("deploy: first auto world is worlds/world_001",
-      code == 0 and world1.is_dir(), code)
-copied = {p.relative_to(world1).as_posix() for p in world1.rglob("*") if p.is_file()}
-expected = set(DEPLOY_FILES)
-check("deploy: copies exactly the manifest entries", copied == expected,
-      f"missing={sorted(expected - copied)} extra={sorted(copied - expected)}")
-check("deploy: summary counts only copied files",
-      f"deployed {len(DEPLOY_FILES)}/{len(DEPLOY_FILES) + 2}" in out
-      and "  skip: scripts/core.py" in out, snippet(out))
-check("deploy: launch hint points at the world",
-      "launch: cd worlds/world_001 && python run.py" in out, snippet(out))
-check("deploy: no .tmp leftovers after success",
-      not list((repo / "worlds").glob("*.tmp")),
-      [p.name for p in (repo / "worlds").glob("*.tmp")])
-code, out = invoke(deploy, repo, [])
-check("deploy: second auto world is worlds/world_002",
-      code == 0 and (repo / "worlds" / "world_002").is_dir(), code)
+# --- look and feel of a world directory ---------------------------------
+world_dir = workdir("world")
+for relative in worlds.WORLD_FILES:
+    path = world_dir / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}", encoding="utf-8")
+check("layout: a full world directory is recognized", worlds.looks_like_world(world_dir))
+(world_dir / "docker-compose.yml").unlink()
+check("layout: a directory without compose is not a world",
+      not worlds.looks_like_world(world_dir))
+check("layout: a missing directory is not a world",
+      not worlds.looks_like_world(workdir("missing") / "nope"))
 
-# The counter follows the highest existing number, not just the count.
-repo = make_repo()
-sparse = repo / "worlds" / "world_007"
-sparse.mkdir(parents=True)
-(sparse / "old.txt").write_text("old", encoding="utf-8")
-code, out = invoke(deploy, repo, [])
-check("deploy: auto name continues after the highest world_NNN",
-      code == 0 and (repo / "worlds" / "world_008").is_dir(), code)
+# --- names ---------------------------------------------------------------
+check("names: ordinary names pass",
+      all(worlds.valid_name(name) for name in ("my_world", "world_001", "a.b-c")))
+check("names: separators and reserved names are refused",
+      not worlds.valid_name("../escape") and not worlds.valid_name("my world")
+      and not worlds.valid_name("CON") and not worlds.valid_name(""))
+check("names: next name skips used numbers",
+      worlds.next_world_name(make_repo([]) / "worlds") == "world_001")
+base = workdir("names") / "worlds"
+(base / "world_002").mkdir(parents=True)
+(base / "world_007").mkdir()
+check("names: next name continues the highest number",
+      worlds.next_world_name(base) == "world_008")
+check("paths: inside the repo is relative, outside stays absolute",
+      worlds.display(Path("D:/repo"), Path("D:/repo/worlds/w")) == "worlds/w"
+      and worlds.display(Path("D:/repo"), Path("D:/elsewhere"))
+      == str(Path("D:/elsewhere")))
 
-# --- deploy: explicit names ----------------------------------------------
-repo = make_repo()
-code, out = invoke(deploy, repo, ["alpha"])
-check("deploy: explicit name -> worlds/<name>",
-      code == 0 and (repo / "worlds" / "alpha").is_dir(), code)
-check("deploy: explicit-name launch hint names it",
-      "launch: cd worlds/alpha && python run.py" in out, snippet(out))
-code, out = invoke(deploy, repo, [])
-check("deploy: auto numbering ignores named worlds",
-      code == 0 and (repo / "worlds" / "world_001").is_dir(), code)
+# --- copy_manifest -------------------------------------------------------
+source = make_repo(["cfg.json", "scripts/runner.py", "setup.json"])
+target = workdir("copied")
+(repo_items := source / "setup.json").unlink()
+copied, total, skipped = worlds.copy_manifest(source, target)
+check("copy: existing files are copied and missing ones reported",
+      copied == 2 and total == 3 and skipped == ["setup.json"],
+      (copied, total, skipped))
+check("copy: the copied tree keeps the layout",
+      (target / "scripts" / "runner.py").is_file() and (target / "cfg.json").is_file())
 
-repo = make_repo()
-code, out = invoke(deploy, repo, ["nested/name"])
-check("deploy: nested names are refused",
-      isinstance(code, str) and code.startswith("error: invalid world name"), code)
-for bad in ("my world", "CON", "nul", "world.", "a:b", ".."):
-    code, out = invoke(deploy, repo, [bad])
-    check(f"deploy: Docker-unsafe name {bad!r} is refused",
-          isinstance(code, str)
-          and code.startswith("error: invalid world name"), code)
-code, out = invoke(deploy, repo, ["--to", "somewhere"])
-check("deploy: the old --to flag is gone", code == 2, code)
+# --- deploy.py: naming, atomic copy, guards -----------------------------
+repo = make_repo(["cfg.json", "scripts/runner.py", "docker-compose.yml", "setup.json"])
+(repo / "setup.json").unlink()          # a fresh machine has no setup.json
+module = fresh_deploy(repo)
+with mock.patch.object(sys, "argv", ["deploy.py", "alpha"]), quiet():
+    module.main()
+target = repo / "worlds" / "alpha"
+check("deploy: a named world is created", target.is_dir(), target)
+check("deploy: only manifest files are copied",
+      (target / "cfg.json").is_file()
+      and (target / "scripts" / "runner.py").is_file()
+      and not (target / "setup.json").exists())
+check("deploy: no staging directory is left behind",
+      not (repo / "worlds" / "alpha.tmp").exists())
 
-# --- deploy: target guards ----------------------------------------------
-repo = make_repo()
-busy = repo / "worlds" / "busy"
-busy.mkdir(parents=True)
-(busy / "keep.txt").write_text("keep", encoding="utf-8")
-code, out = invoke(deploy, repo, ["busy"])
-check("deploy: refuses a non-empty target",
-      isinstance(code, str) and code.startswith("error: target not empty"), code)
-check("deploy: refused target left untouched",
-      (busy / "keep.txt").read_text(encoding="utf-8") == "keep")
-empty = repo / "worlds" / "empty"
-empty.mkdir(parents=True)
-code, out = invoke(deploy, repo, ["empty"])
-check("deploy: an existing empty target is filled",
-      code == 0 and (empty / "deploy.py").is_file(), code)
+with mock.patch.object(sys, "argv", ["deploy.py"]), quiet():
+    module.main()
+check("deploy: the default name is world_001",
+      (repo / "worlds" / "world_001").is_dir())
 
-# --- deploy: nothing to copy --------------------------------------------
-repo = make_repo({"a.txt": "a\n"}, ["gone_a.txt", "gone_b.txt"])
-code, out = invoke(deploy, repo, [])
-check("deploy: nothing copied -> error: nothing to deploy",
-      code == "error: nothing to deploy", code)
-check("deploy: skipped entries reported", "  skip: gone_a.txt" in out, snippet(out))
-worlds = repo / "worlds"
-check("deploy: failed deploy leaves no world and no .tmp",
-      not worlds.exists() or not any(worlds.iterdir()),
-      [p.name for p in worlds.iterdir()] if worlds.exists() else [])
-
-repo = make_repo({"a.txt": "a\n"}, [])
-code, out = invoke(deploy, repo, [])
-check("deploy: an empty manifest is a SystemExit",
-      isinstance(code, str) and code.startswith("error:"), code)
-
-# --- run: world detection ------------------------------------------------
-world = make_world(workdir() / "full_world")
-check("run: full layout looks like a world", run.looks_like_world(world) is True)
-check("run: partial layout (no docker-compose.yml) is not a world",
-      run.looks_like_world(make_world(workdir() / "partial_world",
-                                      compose=False)) is False)
-check("run: missing directory is not a world",
-      run.looks_like_world(workdir() / "no_such_dir") is False)
-
-# --- run: resolution -----------------------------------------------------
-repo = workdir() / "repo"
-make_world(repo / "worlds" / "alpha")
-neutral = workdir()
-with chdir(neutral), mock.patch.object(run, "ROOT", repo):
-    got = run.resolve("alpha")
-check("run: bare name resolves under worlds/",
-      got == (repo / "worlds" / "alpha").resolve(), got)
-
-repo = workdir() / "repo"
-make_world(repo / "worlds" / "alpha")
-explicit = make_world(workdir() / "elsewhere" / "alpha")
-with chdir(explicit.parent), mock.patch.object(run, "ROOT", repo):
-    got = run.resolve("alpha")
-check("run: explicit path wins over worlds/<name>", got == explicit.resolve(), got)
-
-world = make_world(workdir() / "absolute_world")
-nowhere = workdir()
-with chdir(nowhere), mock.patch.object(run, "ROOT", nowhere / "no_repo"):
-    got = run.resolve(str(world))
-check("run: absolute world path works from any cwd",
-      got == world.resolve(), got)
-
-world = make_world(workdir() / "cwd_world")
-with chdir(world), mock.patch.object(run, "ROOT", workdir()):
-    got = run.resolve(None)
-check("run: no arg uses the cwd", got == world.resolve(), got)
-
-partial = make_world(workdir() / "partial_cwd", runner=False)
-with chdir(partial):
+with mock.patch.object(sys, "argv", ["deploy.py", "alpha"]):
     try:
-        run.resolve(None)
-        code = None
-    except SystemExit as exc:
-        code = exc.code
-check("run: cwd without the three files -> SystemExit",
-      code == "error: not a world directory - cd into a world or pass its name",
-      code)
+        with quiet():
+            module.main()
+        refused = False
+    except SystemExit:
+        refused = True
+check("deploy: a non-empty target is refused", refused)
 
-repo = workdir() / "repo"
-make_world(repo / "worlds" / "alpha")
-with chdir(workdir()), mock.patch.object(run, "ROOT", repo):
+with mock.patch.object(sys, "argv", ["deploy.py", "bad name"]):
     try:
-        run.resolve("missing")
-        code = None
-    except SystemExit as exc:
-        code = exc.code
-check("run: unknown name -> SystemExit", code == "error: not a world: missing", code)
+        with quiet():
+            module.main()
+        bad_name = False
+    except SystemExit:
+        bad_name = True
+check("deploy: an unsafe name is refused", bad_name)
 
-# There is deliberately NO "newest world" fallback: the cwd must be a world,
-# even when worlds/world_001 and worlds/world_002 exist.
-repo = workdir() / "repo"
-make_world(repo / "worlds" / "world_001")
-make_world(repo / "worlds" / "world_002")
-empty_cwd = workdir()
-with chdir(empty_cwd):
-    code, out = invoke(run, repo, [])
-check("run: no 'latest world' fallback",
-      code == "error: not a world directory - cd into a world or pass its name"
-      and (repo / "worlds" / "world_001").is_dir()
-      and (repo / "worlds" / "world_002").is_dir(), code)
+external = workdir("external") / "elsewhere"
+with mock.patch.object(sys, "argv", ["deploy.py", "--to", str(external)]), quiet():
+    module.main()
+check("deploy: --to a directory outside the repository works",
+      (external / "cfg.json").is_file())
 
-# --- run: main wiring (docker and the runner mocked) ---------------------
-calls = []
+with mock.patch.object(sys, "argv", ["deploy.py", "alpha", "--to", str(external)]):
+    try:
+        with quiet():
+            module.main()
+        both = False
+    except SystemExit:
+        both = True
+check("deploy: name and --to together are refused", both)
 
+# --- run.py: cwd-only world, machine config, lock -----------------------
+plain = workdir("plain")
+with chdir(plain):
+    try:
+        with quiet():
+            worlds_run.current_world()
+        refused = False
+    except SystemExit:
+        refused = True
+check("run: a non-world directory is refused", refused)
+with mock.patch.object(sys, "argv", ["run.py", "alpha"]):
+    try:
+        with quiet():
+            worlds_run.main()
+        took_argument = False
+    except SystemExit:
+        took_argument = True
+check("run: any argument is refused", took_argument)
 
-def fake_run(cmd, **kwargs):
-    calls.append((list(cmd), kwargs))
-    return mock.Mock(returncode=0)
+machine_world = workdir("machine")
+(machine_world / "world_state").mkdir()
+fake_root = workdir("fake-root")      # no setup.json next to run.py
+with mock.patch.object(worlds_run, "ROOT", fake_root):
+    check("run: a world's own setup.json is the fallback",
+          worlds_run.machine_config(machine_world) == {})
+    (machine_world / "setup.json").write_text(
+        json.dumps({"port": 8091, "image": "ubuntu:22.04"}), encoding="utf-8")
+    check("run: the copied setup.json is read",
+          worlds_run.machine_config(machine_world).get("port") == 8091)
+    (machine_world / "setup.json").write_text("\ufeff" + json.dumps({"port": 8092}),
+                                                encoding="utf-8")
+    check("run: setup.json with a BOM is tolerated",
+          worlds_run.machine_config(machine_world).get("port") == 8092)
 
+lock_world = workdir("locked")
+lock = worlds_run.acquire_lock(lock_world)
+check("lock: the lock lives in world_state",
+      lock == lock_world / "world_state" / "run.lock" and lock.is_file())
+try:
+    worlds_run.acquire_lock(lock_world)
+    second = False
+except SystemExit:
+    second = True
+check("lock: a second writer is refused", second)
+lock.unlink()
+check("lock: the lock is released",
+      worlds_run.acquire_lock(lock_world).is_file())
 
-world = make_world(workdir() / "main_world")
-repo = workdir() / "repo"
-with chdir(workdir()), \
-        mock.patch.object(run.subprocess, "run", side_effect=fake_run), \
-        mock.patch.object(run, "DOCKER", "docker-fake"):
-    code, out = invoke(run, repo, [str(world)])
-target = world.resolve()
-check("run: main exits with the runner's code", code == 0, code)
-check("run: docker compose up in the world",
-      len(calls) == 2
-      and calls[0][0] == ["docker-fake", "compose", "-f", "docker-compose.yml",
-                          "up", "-d"]
-      and calls[0][1].get("cwd") == target,
-      calls[0][0] if calls else "no subprocess call")
-check("run: container name derives from the world dir",
-      calls[0][1]["env"]["CONTAINER_NAME"] == "sbx-main_world",
-      calls[0][1]["env"].get("CONTAINER_NAME"))
-check("run: container image comes from cfg.json",
-      calls[0][1]["env"]["CONTAINER_IMAGE"] == "test:1",
-      calls[0][1]["env"].get("CONTAINER_IMAGE"))
-check("run: scripts/runner.py runs with sys.executable",
-      calls[1][0] == [sys.executable, str(target / "scripts" / "runner.py")]
-      and calls[1][1].get("cwd") == target,
-      calls[1][0] if len(calls) > 1 else "no runner call")
-check("run: fs/ and state/ created before docker",
-      (target / "fs").is_dir() and (target / "state").is_dir())
-check("run: [run] line names the world",
-      "[run] main_world container=sbx-main_world" in out, snippet(out))
+# --- the shipped run.py uses the shared layout --------------------------
+run_source = (ROOT / "run.py").read_text(encoding="utf-8")
+check("run: state comes from the shared worlds module",
+      "from worlds import" in run_source and "STATE_DIR" in run_source)
+check("run: the launcher passes the api key to the runner",
+      "LLM_SANDBOX_API_KEY" in run_source)
+compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+check("compose: the agent files mount uses world_state/fs",
+      "./world_state/fs:/root" in compose, compose[:200])
 
-calls.clear()
-default_world = make_world(workdir() / "default_world", image=None)
-with chdir(workdir()), \
-        mock.patch.object(run.subprocess, "run", side_effect=fake_run):
-    code, out = invoke(run, workdir() / "repo", [str(default_world)])
-check("run: cfg.json without container.image -> ubuntu:22.04",
-      calls and calls[0][1]["env"]["CONTAINER_IMAGE"] == "ubuntu:22.04",
-      calls[0][1]["env"].get("CONTAINER_IMAGE") if calls else "no subprocess call")
-
-finish("worlds checks")
+print()
+finish("world checks")

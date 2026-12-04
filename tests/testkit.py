@@ -102,8 +102,8 @@ class FakeLog:
     def round_start(self, n, pool, each, order):
         self.events.append(("round_start", n, pool, each, list(order)))
 
-    def turn_start(self, name, kind, budget):
-        self.events.append(("turn_start", name, kind, budget))
+    def turn_start(self, name, budget):
+        self.events.append(("turn_start", name, budget))
 
     def action(self, name, index, duration, cut=False):
         self.events.append(("action", name, index, duration, cut))

@@ -1,42 +1,44 @@
 # Тестирование
 
-Тесты проекта — офлайн-скрипты на stdlib: без pytest, без Docker, без сети и
-без LLM. Они проверяют контракты модулей и поведение на фейках; живой стек
-проверяется отдельным ручным протоколом (§5).
+Тесты проекта — офлайн-скрипты на stdlib: без pytest, без Docker, без сети и без LLM.
+Они проверяют контракты модулей и поведение на фейках; живой стек проверяется отдельным
+ручным протоколом (§5). Документация проекта: [`../README.md`](../README.md),
+[`../state.md`](../state.md), [`../setup.md`](../setup.md).
 
 ---
 
 ## 1. Принципы
 
-- **Тест — контракт, а не зеркало реализации.** Наборы писались (и пишутся) по
-  `docs/design.md` и интерфейсам, а не по внутренностям; независимый автор
+- **Тест — контракт, а не зеркало реализации.** Наборы пишутся по `docs/state.md`,
+  `docs/architecture.md` и интерфейсам модулей, а не по внутренностям. Независимый автор
   тестов находит расхождения (так были найдены 4 бага в `gov.py`).
-- **Никаких ослаблений.** Если тест падает — сначала выясняем, виноват код или
-  контракт; «подкрутить ассерт» нельзя.
-- **Детерминизм.** Никаких `sleep` без нужды, никакой зависимости от реальных
-  часов; где нужно — фейковые часы/лог/агенты.
-- **Offline.** Сеть, Docker, GPU и llama-server в автотестах запрещены; HTTP и
-  контейнеры заменяются фейками (см. `test_runtime.py` — FakeHTTPConnection,
-  SSE-строки).
+- **Никаких ослаблений.** Если тест падает — сначала выясняем, виноват код или контракт;
+  «подкрутить ассерт» нельзя.
+- **Детерминизм.** Никаких `sleep` без нужды, зависимости от реальных часов и порядка
+  файловой системы; где нужно — фейковые часы/лог/агенты.
+- **Offline.** Сеть, Docker, GPU и llama-server в автотестах запрещены; HTTP и контейнеры
+  заменяются фейками (`FakeHTTPConnection`, `mock.patch("llm.http.client.HTTPConnection")`).
 - **Зелёный перед коммитом.** Все наборы ниже должны завершаться кодом 0.
 
 ## 2. Наборы
 
 | Набор | Что проверяет |
 |---|---|
-| `tests/test_setup.py` | чистые функции `setup.py`: GGUF, контекст, порты, зеркала, сборка команды сервера, токен/маскирование, кеш |
-| `tests/test_setup_flows.py` | поведение `setup.py` с моками: диалоги, флаги, переиспользование сервера, docker-ветки, порядок фаз, коды выхода, пробник изоляции |
-| `tests/test_runtime.py` | `core`/`round`/`memory`/`tools`/`llm`/`runner` + интеграция подсистем (схемы тулзов, промпт, бюджеты, события) |
-| `tests/test_worlds.py` | `deploy.py`/`run.py`: имена миров, атомарность, манифест, запуск по cwd/имени |
+| `tests/test_setup.py` | чистые функции `setup.py`: GGUF, контекст, порты, зеркала, сборка команды сервера, `--api-key`/маскирование, auth-пробы, изоляция контейнера, кеш/BOM, `is_our_llama`, venv-пробы |
+| `tests/test_setup_flows.py` | поведение `setup.py` с моками: диалоги, флаги, переиспользование/восстановление ключа, docker-ветки, порядок фаз, `--smoke`-ветки, коды выхода |
+| `tests/test_setup_scenarios.py` | сценарии «чистая/тёплая машина», каскад блокировок фаз, `--check` |
+| `tests/test_runtime.py` | `core`/`round`/`agents`/`llm`/`memory`/`tools`/`runner`/`context` + интеграция: реестр тулзов, чаты, голоса, бюджеты раунда, api-key заголовок, 401-подсказка, событие reasoning, worlds/lock |
+| `tests/test_worlds.py` | `scripts/worlds.py`, `deploy.py`, `run.py`: manifest, имена, атомарный деплой, cwd-only запуск, lock, машинный конфиг |
 | `tests/test_social.py` | контракт чатов: создание/список/чтение/отправка/поиск/выход, приватность, лимиты, уведомления |
 | `tests/test_gov.py` | бюджетные голоса (формулы), proposals: окно, кворум, большинство, применение, доставки |
-| `tests/test_compose.py` | статический аудит `docker-compose.yml`: `cap_drop ALL`, разрешённые `cap_add`, `no-new-privileges`, отсутствие escape-путей |
+| `tests/test_compose.py` | статический аудит `docker-compose.yml`: `cap_drop ALL`, разрешённые `cap_add`, `no-new-privileges`, отсутствие escape-путей, bind-mount `world_state/fs` |
 
-Запуск:
+Запуск из корня репозитория:
 
 ```powershell
 python tests\test_setup.py
 python tests\test_setup_flows.py
+python tests\test_setup_scenarios.py
 python tests\test_runtime.py
 python tests\test_worlds.py
 python tests\test_social.py
@@ -44,8 +46,9 @@ python tests\test_gov.py
 python tests\test_compose.py
 ```
 
-Каждый набор печатает `[ok  ]`/`[FAIL]`, в конце — `all <label> passed (N
-checks)`; при падении — код 1 и список имён проваленных проверок.
+Каждый набор печатает `[ok  ]`/`[FAIL]`, в конце — итог; при падении — код 1 и список
+проваленных проверок. Точное число проверок не документируется: оно меняется, важны
+команды запуска и покрытие.
 
 ## 3. `tests/testkit.py`
 
@@ -63,18 +66,18 @@ finish("social checks")          # exit 1 при ошибках
 
 - `check(name, condition, detail="")` — печать и учёт проверки;
 - `finish(label="checks")` — итог и `SystemExit(1)` при падениях;
-- `workdir(name=None)` — свежий каталог под `.test_tmp_<pid>`, автоматически
-  удаляется на выходе (atexit);
+- `workdir(name=None)` — свежий каталог под `.test_tmp_<pid>` внутри репозитория,
+  автоматически удаляется на выходе (atexit);
 - `quiet()` — подавить stdout/stderr для «шумного» кода;
-- `chdir(path)` — временная смена cwd (тесты `load_cfg`, `deploy`/`run`);
-- `FakeLog` — логгер, записывающий события (`round_start`, `turn`, `gov`, …);
+- `chdir(path)` — временная смена cwd;
+- `FakeLog` — логгер, записывающий события (`round_start`, `turn_start`, `gov`, …);
 - `FakeAgent` — минимальный агент планировщика с часами/падением/sleep.
 
-**Почему `.test_tmp_<pid>`, а не `%TEMP%`:** в этом окружении каталог,
-созданный `tempfile.mkdtemp`, может получить DACL, который запрещает запись
-песочному процессу; тогда sqlite падает с `unable to open database file`.
-`testkit.workdir()` создаёт каталог через `Path.mkdir` внутри репозитория, что
-работает и изолируется `.gitignore`.
+**Почему `.test_tmp_<pid>`, а не `%TEMP%`:** каталог, созданный `tempfile.mkdtemp`, может
+получить DACL, запрещающий запись песочному процессу; тогда sqlite падает с `unable to
+open database file`. `testkit.workdir()` создаёт каталог через `Path.mkdir` внутри
+репозитория, что работает и изолируется `.gitignore`. Наборы `setup.py` используют
+`tests/.work/` — он тоже в `.gitignore`.
 
 ## 4. Как писать новый набор
 
@@ -82,58 +85,55 @@ finish("social checks")          # exit 1 при ошибках
    `from testkit import ...`.
 2. Импорт тестируемого модуля: для `setup.py` — через `importlib`
    (`spec_from_file_location`), для `scripts/*` — `sys.path.insert(0, REPO/"scripts")`.
-3. Все state-каталоги — `workdir()`; `run_round(...)` и подобные функции,
-   пишущие состояние, получают `state_dir=str(workdir())`, чтобы не трогать
-   `state/` репозитория.
+3. Все state-каталоги — `workdir()`; функции, пишущие состояние (`run_round`, `deploy.main`),
+   получают `state_dir=str(workdir())` или `mock.patch.object(module, "ROOT", fake_repo)`,
+   чтобы не трогать `world_state/` и `worlds/` репозитория.
 4. Фейки — локальные, если специфичны (SSE, compose), общие — в `testkit`.
 5. Никаких сетевых/докер-вызовов, никаких `print` без `check`.
-6. Убедиться, что в конце `finish("... checks")` и `python tests\test_<area>.py`
-   → exit 0.
-7. Обновить список наборов в этом файле и (если набор проверяет новый контракт)
-   `docs/diff01.md`/handoff.
+6. Убедиться, что в конце `finish("... checks")` и набор выходит с кодом 0.
+7. Обновить список наборов в этом файле и, если контракт новый, `docs/state.md`.
 
 ## 5. Живой протокол (ручной, Docker + LLM)
 
-Автотесты не поднимают контейнер и модель; живой прогон — отдельный шаг, его
-делает человек или агент с полным доступом.
+Автотесты не поднимают контейнер и модель; живой прогон — отдельный шаг, его делает человек
+или агент с полным доступом.
 
-1. **Стек:** `python setup.py --deep --ctx <ctx>` — Docker Desktop
-   автозапускается (согласие хранится в `setup.json: docker_autostart_ok`),
-   llama-server поднимается с `--api-key`, L2-смоук должен показать
-   `gen`+`tool` и **isolation holds (HTTP 401)**.
-2. **Мир:** `python deploy.py <name>`; при необходимости — `worlds/<name>/cfg.json`
-   (например, `rounds`, `gov.proposal_window_rounds`) и
-   `state/admin/broadcast.json` для admin-сообщения раунда.
-3. **Прогон:** `cd worlds/<name>; python run.py` — exit 0, в консоли и
-   `state/log.jsonl` события `round_start/turn/gen/tool/gov`.
+1. **Стек:** `python setup.py` — фазы `python → docker → llama → model → port → context →
+   server → smoke → report`. Установщик сам ставит Python/Docker/llama.cpp, скачивает модель,
+   поднимает llama-server с `--api-key`. `--smoke` добавляет один реальный раунд в контейнере
+   и проверку изоляции: без токена из контейнера должен прийти **HTTP 401** (Docker Desktop
+   пробрасывает `host.docker.internal` на loopback хоста — без ключа агент обойдёт бюджет).
+2. **Мир:** `python deploy.py <name>` → `worlds/<name>` (по умолчанию `world_NNN`);
+   настройки — `worlds/<name>/cfg.json`; admin-сообщение — `world_state/admin/broadcast.json`
+   внутри мира.
+3. **Прогон:** `cd worlds/<name>; python run.py` — `run.py` запускает **текущий каталог**
+   (аргументов не принимает), поднимает compose и вызывает `scripts/runner.py`.
+   В консоли и `world_state/logs/log.jsonl` события `round_start/turn/gen/tool/gov/reasoning`.
 4. **Проверить:**
-   - `state/world.json` (раунд, статусы агентов),
-   - `state/gov.json` (`budget_votes`, proposals, events, spawn_queue),
-   - `state/chats.db` (чаты/сообщения/участники),
-   - `state/admin/inbox.jsonl` (прошедшие admin-proposals),
-   - отсутствие токена в `logs/` (маскирование),
-   - изоляцию: `docker exec <c> bash -c '</dev/tcp/host.docker.internal/8090'`
-     без токена → 401 (или HTTP-пробник).
-5. **SEC:** `docker inspect <c> --format '{{json .HostConfig.CapDrop}} ...'` —
-   `["ALL"]`, ровно 9 add-back, `no-new-privileges`; `apt-get install -y curl`
-   внутри контейнера проходит; `run_bash`-путь (`timeout -k 2`) работает.
-6. **Resume:** увеличить `cfg.rounds`, повторить `run.py` — должно быть
-   `[resume] world.json found: continuing after round N`, состояние чатов/gov
-   сохраняется.
+   - `world_state/world.json` (раунд, статусы агентов),
+   - `world_state/gov.json` (`budget_votes`, proposals, events, spawn_queue),
+   - `world_state/chats.db` (чаты/сообщения/участники),
+   - `world_state/admin/inbox.jsonl` (прошедшие admin-proposals),
+   - отсутствие токена в `logs/` и `setup.json.server_cmd` (маскирование `***`),
+   - изоляцию: `docker exec sbx-<мир> bash -c 'exec 3<>/dev/tcp/host.docker.internal/<port>; printf "GET /v1/models HTTP/1.0\r\n\r\n" >&3; head -1 <&3'`
+     → `401` (или HTTP-пробник из `setup.py:probe_container_llm`).
+5. **SEC:** `docker inspect` — `CapDrop=["ALL"]`, ровно 9 add-back, `no-new-privileges`;
+   `apt-get install -y curl` внутри контейнера проходит; `run_bash`-путь (`timeout -k 2`) работает.
+6. **Resume:** увеличить `cfg.rounds`, повторить `run.py` — `[resume] world.json found`:
+   состояние чатов/gov сохраняется; `run.lock` не остаётся.
 7. **Уборка:** `docker rm -f sbx-*`; при необходимости остановить llama-server
    (`taskkill /PID <pid> /T /F` из `setup.json: server_pid`) и Docker Desktop.
 
-Песочница DSH с режимом `workspace-write` запускает процессы с низкой
-целостностью: Docker-канал и запись в `.git` при этом запрещены. Живые шаги
-требуют разового полного доступа; обходить отказ нельзя — только эскалация или
-человек.
+Песочница DSH с режимом `workspace-write` запускает процессы с низкой целостностью:
+Docker-канал и запись в `.git` при этом запрещены. Живые шаги требуют полного доступа;
+обходить отказ нельзя — только эскалация или человек.
 
 ## 6. Что считается «проверенным»
 
-- Код готов к коммиту, когда **все офлайн-наборы** зелёные и `py_compile`
-  проходит по изменённым файлам.
-- Поведение, которое нельзя проверить офлайн (установки winget/CUDA, UAC,
-  compose up, apt внутри контейнера, реальная модель), проверяется только живым
-  протоколом; в handoff это отмечается отдельно.
-- Новый этап (LIFE/ADMIN/…) не считается готовым без: кода, офлайн-тестов на
-  контракт, обновлённого `manifest.json`, обновлённых `docs/` и зелёного прогона.
+- Код готов к коммиту, когда **все офлайн-наборы** зелёные и `py_compile` проходит по
+  изменённым файлам.
+- Поведение, которое нельзя проверить офлайн (установки winget/CUDA, UAC, compose up, apt
+  внутри контейнера, реальная модель), проверяется только живым протоколом; в `docs/state.md`
+  это отмечается отдельно.
+- Новый этап (LIFE/ADMIN/…) не считается готовым без: кода, офлайн-тестов на контракт,
+  обновлённого `manifest.json`, обновлённых `docs/` и зелёного прогона.

@@ -19,6 +19,7 @@ import gov
 import memory
 import social
 import status
+from worlds import STATE_DIR
 
 SUBSYSTEMS = (memory, social, gov, status)
 
@@ -41,8 +42,14 @@ TOOL_NAMES = {"run_bash"} | {
 
 def _run_bash(args, clock, container, meta, hard_cap) -> dict:
     """One bash command inside the container, bounded by the turn clock."""
-    command = args.get("command", "")
-    limit = min(int(args.get("max_output_chars", 500)), hard_cap)
+    command = str(args.get("command") or "")
+    if not command.strip():
+        return {"error": "empty command", "_meta": meta}
+    try:
+        limit = int(args.get("max_output_chars", 500))
+    except (TypeError, ValueError):
+        limit = 500
+    limit = max(1, min(limit, hard_cap))
     timeout = clock.clamp(30.0)
     if timeout <= 0.05:
         return {"error": "turn budget exhausted", "_meta": meta}
@@ -62,6 +69,9 @@ def _run_bash(args, clock, container, meta, hard_cap) -> dict:
     except subprocess.TimeoutExpired as exc:
         output = (exc.stdout or "") + (exc.stderr or "")
         code, timed_out = None, True
+    except OSError as exc:
+        return {"error": f"cannot run docker: {type(exc).__name__}: {exc}",
+                "_meta": meta}
 
     result = {"output": output[:limit], "exit_code": code, "_meta": meta}
     if len(output) > limit:
@@ -72,11 +82,13 @@ def _run_bash(args, clock, container, meta, hard_cap) -> dict:
 
 
 def execute_tool(name, args, clock, container, round_n, agent="",
-                 state_dir="state", hard_cap=8000, known_agents=None,
+                 state_dir=STATE_DIR, hard_cap=8000, known_agents=None,
                  agent_states=None, cfg=None) -> dict:
     """Dispatch one tool call to the container or to a host subsystem."""
     meta = {"elapsed_s": round(clock.elapsed(), 2),
             "remaining_budget_s": round(clock.remaining(), 2), "round": round_n}
+    if not isinstance(args, dict):
+        return {"error": "tool arguments must be an object", "_meta": meta}
     if name == "run_bash":
         return _run_bash(args, clock, container, meta, hard_cap)
     for module in SUBSYSTEMS:

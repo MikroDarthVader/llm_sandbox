@@ -7,6 +7,21 @@ import socket
 import time
 
 
+def server_ok(host: str, port: int, timeout: float = 3.0) -> bool:
+    """Is a llama-server answering /health? Used by run.py and the runner preflight."""
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            response.read()
+            return response.status == 200
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException):
+        return False
+
+
 class LLMClient:
     def __init__(self, host: str, port: int, api_key: str = ""):
         self.host, self.port = host, port
@@ -33,21 +48,23 @@ class LLMClient:
 
         stats = {"tokens": 0, "reasoning": 0, "reasoning_text": "", "aborted": False,
                  "ttft_s": None, "tool_calls": [], "finish": None}
-        text = []
-        reason = []
-        tcalls = []
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        text: list[str] = []
+        reason: list[str] = []
+        calls: list[dict] = []
+        # The handshake must respect the turn budget too, not only the stream.
+        timeout = max(0.05, clock.clamp(10.0))
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         try:
             conn.request("POST", "/v1/chat/completions",
                          body=json.dumps(body), headers=headers)
-            resp = conn.getresponse()
-            if resp.status != 200:
-                detail = resp.read()[:200]
+            response = conn.getresponse()
+            if response.status != 200:
+                detail = response.read()[:200]
                 hint = (" - the world predates api-key auth: re-deploy it so its "
                         "setup.json carries the llama-server token"
-                        if resp.status in (401, 403) else "")
-                raise RuntimeError(f"HTTP {resp.status}: {detail!r}{hint}")
-            t0 = time.monotonic()
+                        if response.status in (401, 403) else "")
+                raise RuntimeError(f"HTTP {response.status}: {detail!r}{hint}")
+            started = time.monotonic()
             while True:
                 left = clock.remaining()
                 if left <= 0:
@@ -55,7 +72,7 @@ class LLMClient:
                     break
                 conn.sock.settimeout(min(1.0, left))
                 try:
-                    line = resp.readline()
+                    line = response.readline()
                 except socket.timeout:
                     continue                      # re-check the clock
                 if not line:
@@ -74,36 +91,39 @@ class LLMClient:
                     stats["finish"] = choice["finish_reason"]
                 delta = choice.get("delta") or {}
                 piece = delta.get("content") or ""
-                rpiece = delta.get("reasoning_content") or ""
-                if (piece or rpiece or delta.get("tool_calls")) and stats["ttft_s"] is None:
-                    stats["ttft_s"] = time.monotonic() - t0
-                if rpiece:
+                reason_piece = delta.get("reasoning_content") or ""
+                if (piece or reason_piece or delta.get("tool_calls")) \
+                        and stats["ttft_s"] is None:
+                    stats["ttft_s"] = time.monotonic() - started
+                if reason_piece:
                     stats["reasoning"] += 1
-                    reason.append(rpiece)
+                    reason.append(reason_piece)
                 if piece:
                     stats["tokens"] += 1          # ~1 token per SSE chunk
                     text.append(piece)
                     if on_piece:
                         on_piece(piece)
-                for frag in delta.get("tool_calls") or []:
-                    i = frag.get("index", 0)
-                    while len(tcalls) <= i:
-                        tcalls.append({"id": "", "type": "function",
-                                       "function": {"name": "", "arguments": ""}})
-                    tc = tcalls[i]
-                    if frag.get("id"):
-                        tc["id"] = frag["id"]
-                    fn = frag.get("function") or {}
-                    tc["function"]["name"] += fn.get("name") or ""
-                    tc["function"]["arguments"] += fn.get("arguments") or ""
-                    if fn.get("name") or fn.get("arguments"):
+                for fragment in delta.get("tool_calls") or []:
+                    index = fragment.get("index", 0)
+                    while len(calls) <= index:
+                        calls.append({"id": "", "type": "function",
+                                      "function": {"name": "", "arguments": ""}})
+                    call = calls[index]
+                    if fragment.get("id"):
+                        call["id"] = fragment["id"]
+                    function = fragment.get("function") or {}
+                    call["function"]["name"] += function.get("name") or ""
+                    call["function"]["arguments"] += function.get("arguments") or ""
+                    if function.get("name") or function.get("arguments"):
                         stats["tokens"] += 1
+        except (ConnectionError, http.client.HTTPException, socket.timeout) as exc:
+            raise RuntimeError(f"llama-server connection failed: {exc}") from exc
         finally:
             conn.close()
 
-        for i, tc in enumerate(tcalls):
-            if not tc["id"]:
-                tc["id"] = f"call_{i}"
-        stats["tool_calls"] = [tc for tc in tcalls if tc["function"]["name"]]
+        for index, call in enumerate(calls):
+            if not call["id"]:
+                call["id"] = f"call_{index}"
+        stats["tool_calls"] = [call for call in calls if call["function"]["name"]]
         stats["reasoning_text"] = "".join(reason)
         return "".join(text), stats

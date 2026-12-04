@@ -20,7 +20,6 @@
     "scripts/context.py",
     "scripts/worlds.py",
     "prompts/base_system.md",
-    "prompts/user_task.md",
-    "prompts/genesis.md"
+    "prompts/user_task.md"
   ]
 }

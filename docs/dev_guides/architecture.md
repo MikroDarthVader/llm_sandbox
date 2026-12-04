@@ -1,12 +1,12 @@
 # Архитектура llm_sandbox
 
-Документ для следующего контекста: как устроен проект, какие паттерны приняты,
-где что лежит и как добавить новый этап (LIFE, ADMIN, PROMPT) без переписывания
-существующего.
+Документ для следующего контекста: как устроен код, какие паттерны приняты, где что лежит
+и как добавить новый этап (LIFE, ADMIN, PROMPT) без переписывания существующего.
 
-Связанные гайды: [`code_style.md`](code_style.md), [`testing.md`](testing.md).
-Дизайн самой симуляции — `docs/design.md` и `docs/diff01.md`; состояние
-последнего захода — `docs/setup_WIP/session_2026-12-03.md`.
+Связанные документы: [`code_style.md`](code_style.md), [`testing.md`](testing.md).
+Остальное — в `docs/`: [`architecture.md`](../architecture.md) (замысел и целевая модель),
+[`state.md`](../state.md) (что работает сейчас), [`setup.md`](../setup.md) (установка),
+[`roadmap.md`](../roadmap.md) (порядок этапов).
 
 ---
 
@@ -15,30 +15,32 @@
 ```
 entry points:  setup.py        deploy.py      run.py
                     │               │             │
-                    ▼               ▼             ▼
-              scripts/worlds.py   runner.py (loop, persistence, Logger)
-                                        │
-                                   round.py (apply → work → close)
-                                        │
-                          agents.py ── llm.py
-                                        │
-                    tools.py (registry) ─┴─ run_bash (inside container)
-                                        │
-                    subsystems: memory · social · gov · status
-                                        │
-                    context.py (system-prompt assembly)
-                                        │
+                    └───────┬───────┴─────────────┘
+                            ▼
+                    scripts/worlds.py (layout: worlds/, world_state/, manifest)
+                            │
+                    runner.py (persistence, Logger, round loop, pause)
+                            │
+                       round.py (apply → work → close)
+                            │
+            agents.py ── llm.py (SSE, api-key) ── context.py (prompt sections)
+                            │
+                    tools.py (registry) ──── run_bash (inside container)
+                            │
+            subsystems: memory · social · gov · status
+                            │
                     stateio.py (host I/O)        core.py (pure domain)
 ```
 
-Зависимости идут **только вниз**, циклов нет. Практические следствия:
+Зависимости идут **только вниз**, циклов нет:
 
-- `core.py` не знает ни о файлах, ни о подсистемах — только время и состояние.
+- `core.py` — только время и состояние (без I/O).
 - `stateio.py` — единственное место, где библиотечный код трогает диск.
-- Подсистемы не знают про `runner.py`, `round.py` и друг о друге (кроме
-  `status`, который читает `gov`/`social` как read-only).
+- Подсистемы не знают про `runner.py`/`round.py` друг о друге (кроме `status`, который
+  читает `gov`/`social` как read-only).
 - `agents.py` не собирает промпт сам — это делает `context.py`.
-- `tools.py` не содержит логики тулзов — только реестр и `run_bash`.
+- `tools.py` — реестр и `run_bash`; логика тулзов в модулях подсистем.
+- `worlds.py` — layout мира, общий для `setup.py`, `deploy.py`, `run.py`.
 
 ### Модули
 
@@ -46,26 +48,25 @@ entry points:  setup.py        deploy.py      run.py
 |---|---|---|
 | `scripts/core.py` | `TurnClock`, `TurnResult`, `AgentState`, `WorldState` | любой I/O |
 | `scripts/stateio.py` | пути состояния, tolerant JSON, atomic write, `error()`, `as_int()`, `preview()` | знание о конкретных подсистемах |
-| `scripts/memory.py` | пул заметок агента (`state/agents/<name>.json`) | контейнер, сеть |
-| `scripts/social.py` | чаты (`state/chats.db`, SQLite) | контейнер, сеть |
-| `scripts/gov.py` | бюджетные голоса и proposals (`state/gov.json`) + фазы apply/close | прямые LLM-вызовы |
-| `scripts/status.py` | read-only запросы: `list_agents`, `read_state`, `get_budget` | запись состояния |
-| `scripts/tools.py` | реестр тулзов, схемы, `execute_tool`, `run_bash` | бизнес-логика подсистем |
-| `scripts/context.py` | сборка system prompt из секций, порядок секций | I/O подсистем |
-| `scripts/agents.py` | протокол `Agent`, `LLMAgent` (tool loop) | сборка промпта, работа с файлами |
+| `scripts/worlds.py` | `WORLDS_DIR`/`STATE_DIR`/`WORLD_FILES`, manifest, копирование, имена, `looks_like_world` | запуск процессов |
+| `scripts/memory.py` | пул заметок агента (`world_state/agents/<name>.json`) | контейнер, сеть |
+| `scripts/social.py` | чаты (`world_state/chats.db`, SQLite) | контейнер, сеть |
+| `scripts/gov.py` | бюджетные голоса и proposals (`world_state/gov.json`) + фазы apply/close | прямые LLM-вызовы |
+| `scripts/status.py` | read-only: `list_agents`, `read_state`, `get_budget` | запись состояния |
+| `scripts/tools.py` | реестр подсистем, `TOOLS_SCHEMA`, `execute_tool`, `run_bash` | бизнес-логика подсистем |
+| `scripts/context.py` | system prompt из секций (`CONTEXT_MODULES`), user message хода | I/O подсистем |
+| `scripts/agents.py` | протокол `Agent`, `LLMAgent` (tool loop, retry) | сборка промпта, файлы |
 | `scripts/round.py` | фазы apply/work/close, бюджеты, порядок ходов | персистентность мира |
-| `scripts/runner.py` | загрузка/сохранение мира, `Logger`, цикл, resume, pause/broadcast | логика раунда/тулзов |
-| `scripts/llm.py` | SSE-клиент llama-server (stdlib) | знания о тулзах |
-| `scripts/worlds.py` | layout мира: manifest, копирование, поиск/имена/валидация | запуск процессов |
-| `deploy.py`, `run.py` | тонкие CLI-обёртки | бизнес-логика |
-| `setup.py` | сетап машины (stdlib, до venv): фазы python→…→report | логика симуляции |
+| `scripts/runner.py` | `world_state/world.json`, `Logger`, цикл, resume, pause/broadcast | логика раунда/тулзов |
+| `scripts/llm.py` | SSE-клиент llama-server, `server_ok`, `--api-key` | знания о тулзах |
+| `deploy.py`, `run.py` | тонкие CLI над `worlds.py`; `run.py` запускает текущий каталог | бизнес-логика |
+| `setup.py` | установщик (stdlib, до venv): 9 фаз + опциональный `--smoke` | логика симуляции |
 
 ---
 
 ## 2. Протокол подсистемы (главный паттерн расширения)
 
-Каждая host-подсистема — обычный модуль `scripts/<name>.py`, экспортирующий
-одинаковый набор:
+Каждая host-подсистема — модуль `scripts/<name>.py` с одинаковым набором:
 
 ```python
 TOOL_NAMES: tuple[str, ...]          # имена, которые она обслуживает
@@ -80,37 +81,33 @@ def close_phase(world, state_dir, cfg) -> list[str]
 
 Правила:
 
-- `apply` возвращает payload или `{"error": "<причина>"}`; исключения не
-  бросаются на ожидаемых ошибках модели (см. `stateio.error`). `_meta` с
-  таймингом добавляет `tools.execute_tool`, не сама подсистема.
-- `state_dir` передаётся явно: подсистема не читает глобальных путей, поэтому
-  её можно тестировать в любом временном каталоге.
-- `render_section` возвращает блок для system message или `""` (молчит).
-  Порядок секций задаёт `context.CONTEXT_MODULES`, а не подсистемы.
-- `apply_phase`/`close_phase` возвращают строки для журнала (`Logger.gov`),
-  которые `round.py` печатает и пишет в `state/log.jsonl`.
-- Состояние подсистемы — её личные файлы под `state_dir`; форматы описаны в §4.
+- `apply` возвращает payload или `{"error": "<причина>"}` (`stateio.error`);
+  `_meta` с таймингом добавляет `tools.execute_tool`, не сама подсистема.
+- `state_dir` передаётся явно (`world_state`): подсистема не читает глобальных путей,
+  поэтому тестируется в любом временном каталоге.
+- `render_section` возвращает блок system message или `""`; порядок — в
+  `context.CONTEXT_MODULES`.
+- `apply_phase`/`close_phase` возвращают строки для журнала (`Logger.gov`), которые
+  `round.py` печатает и пишет в `world_state/logs/log.jsonl`.
+- Состояние подсистемы — её файлы под `state_dir` (форматы в §4).
 
-Текущие подсистемы: `memory`, `social`, `gov`, `status`. Когда появятся `life`
-и `admin`, они подключаются тем же протоколом.
+Текущие подсистемы: `memory`, `social`, `gov`, `status`. Базовый `run_bash` живёт в
+`tools.py` и в реестр подсистем не входит.
 
 ---
 
 ## 3. Реестры вместо длинных `if`-цепочек
 
-Расширение не требует правки диспетчеров:
-
-- **Тулзы.** `tools.SUBSYSTEMS = (memory, social, gov, status)` — из этого
-  кортежа собираются `TOOLS_SCHEMA` и `TOOL_NAMES`, а `execute_tool` ищет
-  модуль по `TOOL_NAMES`. Добавить подсистему = добавить один элемент кортежа.
-- **Промпт.** `context.CONTEXT_MODULES = (gov, memory, social)` — порядок
-  секций system message задаётся здесь, один раз.
+- **Тулзы.** `tools.SUBSYSTEMS = (memory, social, gov, status)` — из него собираются
+  `TOOLS_SCHEMA`/`TOOL_NAMES`, `execute_tool` ищет модуль по `TOOL_NAMES`. Новая
+  подсистема = один элемент кортежа.
+- **Промпт.** `context.CONTEXT_MODULES = (gov, memory, social)` — порядок секций.
 - **Фазы раунда.** `round.run_round` вызывает `gov.apply_phase` до ходов и
-  `gov.close_phase` после. Новые фазовые модули добавляются в том же месте,
-  сигнатура `(world, state_dir, cfg) -> list[str]` позволяет не менять раунд.
+  `gov.close_phase` после; сигнатура `(world, state_dir, cfg) -> list[str]` позволяет
+  добавлять LIFE/ADMIN-хуки, не меняя раунд.
 
-Преимущество: один источник правды для схем, имён и порядка; тесты проверяют
-реестр целиком (`tests/test_runtime.py`, секция tools), а не каждый `if`.
+Один источник правды для схем, имён и порядка; тесты проверяют реестр целиком
+(`tests/test_runtime.py`), а не каждый `if`.
 
 ---
 
@@ -119,32 +116,33 @@ def close_phase(world, state_dir, cfg) -> list[str]
 | Путь | Владелец | Формат | В git? |
 |---|---|---|---|
 | `cfg.json` | проект | JSON | да |
-| `setup.json` | машина (пишет `setup.py`) | JSON, tolerant read | нет |
+| `setup.json` | машина (`setup.py`) | JSON, tolerant read, токен маскируется в `server_cmd` | нет |
 | `manifest.json` | проект | JSON whitelist | да |
-| `worlds/<name>/` | `deploy.py` | копия среды + `state/` + `fs/` | нет |
-| `checkpoints/` | старые миры | legacy | нет |
-| `state/world.json` | `runner.py` | `{round, agents[]}` | нет |
-| `state/log.jsonl` | `runner.Logger` | события по одному JSON/строку | нет |
-| `state/agents/<name>.json` | `memory.py` | `{memory[], next_id}` | нет |
-| `state/chats.db` | `social.py` | SQLite | нет |
-| `state/gov.json` | `gov.py` | голоса, proposals, deliveries, events, spawn_queue | нет |
-| `state/admin/inbox.jsonl` | `gov.py` (apply admin-proposal) | строки JSON | нет |
-| `state/admin/broadcast.json` | admin/runner | `{for_round, text}` | нет |
-| `fs/` | агенты (bind-mount в `/root`) | произвольные файлы | нет |
+| `worlds/<name>/` | `deploy.py` | копия среды + `world_state/` | нет |
+| `world_state/world.json` | `runner.py` | `{round, agents[]}` | нет |
+| `world_state/logs/log.jsonl` | `runner.Logger` | события по строке JSON | нет |
+| `world_state/agents/<name>.json` | `memory.py` | `{memory[], next_id}` | нет |
+| `world_state/chats.db` | `social.py` | SQLite | нет |
+| `world_state/gov.json` | `gov.py` | голоса, proposals, deliveries, events, spawn_queue | нет |
+| `world_state/admin/inbox.jsonl` | `gov.py` (admin-proposal) | строки JSON | нет |
+| `world_state/admin/broadcast.json` | `runner.py`/admin | `{for_round, text}` | нет |
+| `world_state/fs/` | агенты (bind-mount `/root`) | произвольные файлы | нет |
+| `world_state/run.lock` | `run.py` | PID писателя | нет |
 
 Правила:
 
-- **Один владелец на файл.** Никто, кроме владельца, не пишет файл; читать
-  можно (например, `status.read_state` читает `gov`/`social`).
+- **Один владелец на файл.** Читать можно (`status.read_state` читает `gov`/`social`),
+  писать — только владельцу.
 - **Запись только атомарная** — `stateio.write_json_atomic` (tmp + replace).
-- **Чтение только tolerant** — `stateio.read_json` (битый/отсутствующий/BOM →
-  default). Никогда не падать на состоянии мира.
-- **Машинное ≠ проектное.** Пути/порт/токен — в `setup.json` (gitignored);
-  проектные настройки — в `cfg.json`. Пересечений полей нет.
-- **Мир самодостаточен:** `deploy.py` копирует ровно `manifest.json`; `state/`
-  и `fs/` в манифест не входят, поэтому деплой из живого мира даёт чистую среду.
-- `setup.json` копируется в мир (`manifest.json` включает его) — мир переносим,
-  но пути протухают при переносе на другую машину (известное ограничение).
+- **Чтение только tolerant** — `stateio.read_json` (битый/отсутствующий/BOM → default);
+  состояние мира не должно ронять код.
+- **Машинное ≠ проектное.** Пути/порт/токен — в `setup.json`; проектные параметры — в
+  `cfg.json` (включая `gov.proposal_window_rounds` и `budget.mrot_s`).
+- **Один каталог состояния.** `run.py` создаёт `world_state/` (в мире или в корне
+  репозитория, если корень сам работает миром) и передаёт `STATE_DIR` дальше.
+- **Мир самодостаточен:** `deploy.py` копирует ровно `manifest.json`; `world_state/`
+  в манифест не входит. `run.py` запускает **текущий каталог** (без аргументов);
+  машинные факты берёт из корневого `setup.json`, fallback — копия в мире.
 
 ---
 
@@ -152,110 +150,102 @@ def close_phase(world, state_dir, cfg) -> list[str]
 
 `runner.main`:
 
-1. `world.round += 1`; читает `state/admin/broadcast.json` для раунда и кладёт
-   текст в `agent.broadcast`.
-2. `round.run_round(world, agents, cfg, log, state_dir)`:
-   - **apply** — `gov.apply_phase`: применяются прошедшие proposals, результаты
-     прошлого раунда превращаются в события этого раунда;
-   - **budgets** — `gov.allocate` по голосам раунда `round-1`; если голосов нет
-     или пул вырожден — равный split (см. `_budget_numbers`);
-   - **work** — детерминированный shuffle `Random(seed + round)`, у каждого
-     агента свой `TurnClock(budget)` и `LLMAgent.take_turn`;
-   - **close** — `gov.close_phase`: закрытие proposals по кворуму/большинству,
-     доставки на следующий раунд.
-3. `save_world` (атомарно) после каждого раунда; Ctrl+C просит завершить текущий
-   раунд; `pause_each_round` даёт возможность ввести broadcast.
+1. `world.round += 1`; читает `world_state/admin/broadcast.json` для раунда и кладёт текст
+   в `agent.broadcast`.
+2. `round.run_round(world, agents, cfg, log, state_dir=world_state)`:
+   - **apply** — `gov.apply_phase`: применяются прошедшие proposals (spawn → очередь,
+     archive → статус, admin → inbox), доставляются результаты прошлого раунда;
+   - **budgets** — `gov.allocate` по голосам раунда `round-1`; без голосов — равный split;
+   - **work** — детерминированный shuffle `Random(seed + round)`, у каждого агента свой
+     `TurnClock(budget)` и `LLMAgent.take_turn`;
+   - **close** — `gov.close_phase`: proposals с истёкшим окном решаются по кворуму.
+3. `save_world` после каждого раунда; Ctrl+C завершает текущий раунд; `pause` даёт ввести
+   broadcast.
 
-Промпт агента на ход:
+Промпт хода:
 
 ```
-system = base_system.md
+system = prompts/base_system.md
        + context sections (gov events/open proposals, memory snapshot, unread chats)
 user   = "Your name: … Round N. Your budget: Xs." (+ broadcast) + task
 ```
 
-`LLMClient.chat` → стриминг; при `tool_calls` вызывается
-`tools.execute_tool` → подсистема или `run_bash` (`docker exec … timeout -k 2`);
-результат (JSON, с `_meta`) добавляется в сообщения; цикл повторяется, пока
-модель не ответит без тулзов или не кончится `TurnClock`.
+`LLMClient.chat` (Bearer-токен, SSE) → при `tool_calls` вызывается `tools.execute_tool`
+→ подсистема или `run_bash` (`docker exec … timeout -k 2`); результат JSON (с `_meta`)
+добавляется в сообщения; цикл до ответа без тулзов / исчерпания `TurnClock`.
 
 ---
 
 ## 6. Инварианты
 
 - **Время — единственная валюта.** Бюджет — wall-clock секунды; `TurnClock` на
-  `time.monotonic`; все блокирующие вызовы получают `clock.clamp(...)`.
-- **Промпт не подсказывает стратегию.** Только интерфейс: факты о мире, синтаксис
-  API, механика бюджета. MROT агентам не упоминается.
+  `time.monotonic`; блокирующие вызовы получают `clock.clamp(...)`.
+- **Промпт не подсказывает стратегию.** Только интерфейс: факты о мире, синтаксис API,
+  механика бюджета. MROT агентам не упоминается.
 - **Агенты равны.** Никаких ролей в коде; различия только в истории/памяти.
-- **Ошибка — данные, не исключение.** `{"error": …}` для ожидаемых отказов;
-  исключение агента изолируется раундом (`ended_by="error"`).
-- **Приватность и лимиты.** Агент видит только свои чаты; чужие — `unknown
-  chat`. Сообщение ≤ 2000 токенов, память ≤ 400, чтение > 3000 токенов —
-  fail-fast «narrow it».
-- **Бюджет безопасен при вырожденном конфиге:** при `D ≤ 0` — равный split,
-  отрицательных бюджетов нет.
-- **Детерминизм:** порядок агентов и голосование воспроизводимы при том же
-  `seed`/состоянии; случайность только из `cfg["seed"]`.
-- **Английский в коде,** русский — только в `docs/`. См. `code_style.md`.
-- **Секреты не логируются:** токен llama-server маскируется (`--api-key ***`).
+- **Ошибка — данные, не исключение.** `{"error": …}` для ожидаемых отказов; исключение
+  агента изолируется раундом (`ended_by="error"`).
+- **Приватность и лимиты.** Агент видит только свои чаты; сообщение ≤ 2000 токенов,
+  память ≤ 400, чтение > 3000 токенов — fail-fast «narrow it».
+- **Бюджет безопасен при вырожденном конфиге:** при `D ≤ 0` — равный split.
+- **Изоляция LLM обязательна:** сервер на `127.0.0.1` с `--api-key`; из контейнера без
+  токена — 401. `setup.py --smoke` это проверяет. Не ослаблять без решения.
+- **Детерминизм:** порядок агентов/голосование воспроизводимы при том же `seed`.
+- **Английский в коде,** русский — в `docs/`. См. `code_style.md`.
+- **Секреты не логируются:** токен маскируется (`--api-key ***`).
 
 ---
 
 ## 7. Рецепты для следующих этапов
 
 ### LIFE (имена, спавн, grace)
-1. Новый `scripts/life.py` с протоколом подсистемы (§2):
-   - имя из пула, `spawn_queue` из `gov.json` → новый `AgentState`;
-   - `grace_rounds_left`, удаление terminating, трекер `chat_message`.
-2. Подключить: `tools.SUBSYSTEMS += (life,)`; при необходимости добавить
-   `render_section`; в `round.run_round` — фазовый хук (`begin_round`/`close`)
-   или расширить `gov.apply_phase` через свой модуль по тому же протоколу.
-3. `manifest.json` += `scripts/life.py`; `prompts/base_system.md` — только
-   интерфейс (если появились новые тулзы); `docs/diff01.md` — статус.
+1. `scripts/life.py` по протоколу §2: имена из пула, `spawn_queue` из `gov.json` →
+   `AgentState` в `world_state/world.json`, `grace_rounds_left`, архив terminating.
+2. Подключить: `tools.SUBSYSTEMS += (life,)` (если нужны тулзы), при необходимости
+   `context.CONTEXT_MODULES`; фазовый хук (`apply_phase`/`close_phase`) в `round.py`.
+3. `manifest.json` += `scripts/life.py`; `prompts/base_system.md` — только интерфейс;
+   `docs/state.md` и `docs/roadmap.md` — статус.
 
 ### ADMIN (ответы админа)
-1. `scripts/admin.py`: чтение `state/admin/inbox.jsonl`, доставка ответов
-   proposer'у и голосовавшим, пауза после раунда (`round`/`runner` хук).
+1. `scripts/admin.py`: `world_state/admin/inbox.jsonl`, доставка ответа proposer'у и
+   голосовавшим, пауза после раунда (`runner.pause` — точка расширения).
 2. Тулзы `list_admin_requests`/`answer_admin_request` — по протоколу.
-3. Паузу в `runner.py` реализовать как «остановиться после раунда», не блокируя
-   остальные миры.
 
 ### Новая тулза в существующей подсистеме
 1. `TOOL_NAMES` += имя; `TOOLS_SCHEMA` += схема; ветка в `apply`;
-2. тест: unit в `tests/test_<area>.py` + реестр в `test_runtime` (если тулзов
-   стало больше — обнови ожидаемый набор имён там).
+2. unit-тест в `tests/test_<area>.py` + реестр в `test_runtime` (при изменении набора).
 
 ### Новая секция system message
 1. `render_section(...) -> str` в подсистеме;
-2. добавить модуль в `context.CONTEXT_MODULES` (порядок = приоритет);
-3. интеграционный тест в `test_runtime`: подстрока секции в system prompt.
+2. модуль в `context.CONTEXT_MODULES` (порядок = приоритет);
+3. интеграционный тест в `test_runtime`.
 
 ### Изменение layout мира
-Только через `scripts/worlds.py` + `manifest.json`; `deploy.py`, `run.py`,
-smoke в `setup.py` берут правила оттуда. Правки в копии мира не переносятся —
-меняй мастер и делай `python deploy.py <name>`.
+Только `scripts/worlds.py` + `manifest.json`; `deploy.py`, `run.py`, smoke в `setup.py`
+берут правила оттуда. Правки в копии мира не переносятся — меняй мастер и делай
+`python deploy.py <name>`.
 
-### Новая фаза setup.py
-Функция `phase_<name>(cache, args) -> "ok"|"fixed"|"todo"|"fail"|"skip"` в
-`PHASES`, зависимости — в `BLOCKED_BY`; `--check` не мутирует; только stdlib.
+### setup.py
+Установщик **заморожен**: правки — только с отдельным решением и обновлением
+`docs/setup.md`. Единственное расширение этапа C — флаг `--smoke` (реальный раунд +
+проверка изоляции); новый функционал добавлять в `worlds.py`/рантайм, а не в фазы.
 
 ---
 
 ## 8. Принятые архитектурные решения
 
-- **`setup.py` — один файл stdlib.** Запускается до venv, поэтому не может
-  зависеть от структуры проекта; это осознанное исключение из модульности.
-  Общие правила миров при этом вынесены в `scripts/worlds.py`, которым
-  пользуются и setup, и entry points.
-- **SQLite для чатов, JSON для мелкого состояния.** Чаты — потенциальные базы
-  данных с поиском; `LIKE`/индексы дешевле самодельного поиска. Бюджет/proposals
-  малы и удобны как один JSON.
-- **Хост хранит всё, что должно переживать раунды;** контейнер — только `fs/` и
-  установленные агентами пакеты (эфемерны). Модель видит только тулзы.
-- **Агент не знает внутренних id** (`a1`), только имена; `list_agents` — способ
-  узнать имена соседей (добавлен после живого теста, где агенты их выдумывали).
-- **Изоляция LLM от контейнера обязательна:** сервер на `127.0.0.1` + `--api-key`;
-  смоук проверяет, что из контейнера без токена приходит 401. Это не опция.
-- **Тесты — контракт, а не зеркало кода:** независимые наборы пишутся по
-  `docs/design.md` и проверяют интерфейс (см. `testing.md`).
+- **`setup.py` — один файл stdlib** (запускается до venv) и **заморожен** после этапа A.
+  Общие правила миров вынесены в `scripts/worlds.py`.
+- **Один каталог `world_state/`** на мир: логи, агенты, чаты, gov, admin, fs, lock.
+  `run.py` запускает текущий каталог; корень репозитория — тоже валидный мир.
+- **SQLite для чатов, JSON для мелкого состояния.** Чаты — потенциальная база с поиском;
+  бюджет/proposals малы и удобны одним JSON.
+- **Хост хранит всё, что переживает раунды;** контейнер — только `world_state/fs` и
+  установленные агентами пакеты.
+- **Агент не знает внутренних id** (`a1`), только имена; `list_agents` — способ узнать
+  соседей (добавлен после живого теста, где агенты их выдумывали).
+- **Изоляция LLM от контейнера обязательна:** `--api-key` + проверка 401 из контейнера.
+- **Документация с одним владельцем темы** (`docs/README.md` §«Кто за что отвечает»);
+  новые правила кода/тестов — в `docs/dev_guides/`.
+- **Тесты — контракт, а не зеркало кода:** независимые наборы пишутся по `docs/state.md`
+  и интерфейсам (см. `testing.md`).

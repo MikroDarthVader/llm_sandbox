@@ -65,7 +65,7 @@ check("compose: container idles after start",
 check("compose: the working directory is /root",
       values("working_dir") == ["/root"], values("working_dir"))
 check("compose: the agent files bind mount is preserved",
-      values("volumes") == ["./fs:/root"], values("volumes"))
+      values("volumes") == ["./world_state/fs:/root"], values("volumes"))
 
 # --- hardening -----------------------------------------------------------
 check("security: the default capability set is dropped",

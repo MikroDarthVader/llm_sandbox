@@ -5,10 +5,10 @@ stdlib only: the script runs before a venv exists.
 Phases: python -> docker -> llama -> model -> port -> context -> server -> smoke -> report.
 
     python setup.py            interactive: asks for whatever is missing in setup.json
-    python setup.py --check    diagnostics only: no setup.json writes, no traffic
-                               (the log file is still appended)
+    python setup.py --check    diagnostics only: nothing is installed or downloaded,
+                               nothing is written to setup.json
     python setup.py --reset    ignore setup.json
-    python setup.py --deep     full smoke with the real LLM + model sha256
+    python setup.py --smoke    + one world round in the container (isolation check)
 
 The script never makes important decisions: model, port, context and every
 download are confirmed by a human. There is deliberately no --yes.
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
-import http.client
 import io
 import json
 import os
@@ -31,6 +30,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -39,14 +39,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent
 SETUP_JSON = REPO_ROOT / "setup.json"
 VENV_DIR = REPO_ROOT / "venv"
-MODELS_DIR = REPO_ROOT / "models"
+RESOURCES_DIR = REPO_ROOT / "resources"
+MODELS_DIR = RESOURCES_DIR / "models"
 LOGS_DIR = REPO_ROOT / "logs"
-TOOLS_DIR = REPO_ROOT / "llama.cpp"
+TOOLS_DIR = RESOURCES_DIR / "llama.cpp"
 SETUP_LOG = LOGS_DIR / "setup.log"
 LLAMA_LOG = LOGS_DIR / "llama-server.log"
 
-# World layout rules (manifest, copy, world detection) live in scripts/worlds.py
-# so setup, deploy.py and run.py cannot drift apart.
+# World layout rules (manifest, state dir, copy) live in scripts/worlds.py so
+# setup.py, deploy.py and run.py cannot drift apart.
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import worlds as worldlib  # noqa: E402
 
@@ -58,8 +59,11 @@ BUFFER_MIB = 1280                   # CUDA graphs + headroom (+817 MiB measured)
 IMAGE = "ubuntu:22.04"
 LLAMA_HOST = "127.0.0.1"
 PORT_CANDIDATES = (8090, 8080, 8091, 8181, 18090)
+DOCKER_EXE_TYPICAL = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
+DOCKER_DESKTOP_TYPICAL = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
 
 GH_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+GH_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30"
 # Mirrors proxy both api.github.com and releases/download. v4 answered 200 for
 # both in the measurements.
 GH_MIRRORS = (
@@ -80,6 +84,7 @@ _PHASE_STATUS: dict[str, str] = {}
 _WARNINGS: list[str] = []
 _SSL_FALLBACK_USED = False
 _ASK_TRIES = 3
+CTX_PRESETS = (4096, 8192, 16384, 32768, 65536, 131072)
 _MODEL_REQUEST = ""                 # --model NAME (not a path) to search on HF
 _API_KEY = ""                       # llama-server token; empty = not configured
 
@@ -111,47 +116,146 @@ def warn(msg: str) -> None:
     log(msg, "WARN")
 
 
-def ask(prompt: str, default: str | None = None) -> str:
-    """Empty input takes the default; without one the answer is required."""
-    shown = f" [{default}]" if default is not None else ""
+# --------------------------------------------------------------------------- #
+# Output: colours, phase banners, tables, questions
+# --------------------------------------------------------------------------- #
+
+_STYLE = {"bold": "1", "dim": "2", "cyan": "36", "green": "32", "yellow": "33",
+          "red": "31"}
+_USE_COLOR = False
+
+
+def setup_colors(mode: str = "auto") -> None:
+    """auto: only on a terminal; always/never override it."""
+    global _USE_COLOR
+    if mode == "never" or os.environ.get("NO_COLOR"):
+        _USE_COLOR = False
+    elif mode == "always":
+        _USE_COLOR = True
+    else:
+        try:
+            _USE_COLOR = bool(sys.stdout.isatty())
+        except Exception:                           # noqa: BLE001
+            _USE_COLOR = False
+
+
+def paint(text: str, style: str) -> str:
+    code = _STYLE.get(style)
+    return f"\033[{code}m{text}\033[0m" if (code and _USE_COLOR) else text
+
+
+STEP_INFO = {
+    "python": "checks the interpreter and creates the venv",
+    "docker": "makes sure Docker and the base image are usable",
+    "llama": "finds or installs the llama.cpp server",
+    "model": "chooses the model file the agents will run on",
+    "port": "picks a port for the server",
+    "context": "chooses how much context the model gets",
+    "server": "starts the server and waits until it answers",
+    "smoke": "checks that docker compose accepts the world config",
+    "report": "summarises what changed on this machine",
+}
+
+
+def banner(name: str, index: int = 0) -> None:
+    """A blank line, a rule with the step number, and what the step is for."""
+    total = len(PHASE_ORDER)
+    title = f"── {index}/{total} · {name} " if index else f"── {name} "
+    print()
+    print(paint(title.ljust(64, "─"), "bold"))
+    purpose = STEP_INFO.get(name)
+    if purpose:
+        print("   " + paint(purpose, "dim"))
+
+
+def render_table(headers: list[str], rows: list[list], aligns: str = "") -> list[str]:
+    """Aligned table. Columns never shift between rows: widths are global."""
+    cells = [[str(cell) for cell in row] for row in rows]
+    widths = [len(head) for head in headers]
+    for row in cells:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    aligns = (aligns + "<" * len(headers))[:len(headers)]
+
+    def line(row: list[str]) -> str:
+        return "  ".join(f"{cell:{align}{width}}"
+                         for cell, align, width in zip(row, aligns, widths)).rstrip()
+
+    out = [paint(line(headers), "bold"), paint(line(["-" * w for w in widths]), "dim")]
+    out.extend(line(row) for row in cells)
+    return out
+
+
+def show_table(headers: list[str], rows: list[list], aligns: str = "") -> None:
+    for text in render_table(headers, rows, aligns):
+        print("  " + text)
+
+
+def ask(prompt: str, default: str | None = None, *, hint: str = "",
+        default_note: str = "") -> str:
+    """One contract for every question: title, what the variants mean, what Enter does.
+
+    The Enter line is printed once, by this function: hints must not repeat it.
+    """
+    print()
+    print(paint(f"? {prompt}", "cyan"))
+    for row in hint.splitlines():
+        print("  " + paint(row, "dim"))
+    if default is not None:
+        shown = f"{default_note} ({default})" if default_note else default
+        print("  " + paint(f"default - {shown}", "dim"))
+    else:
+        print("  " + paint("default - none, an answer is required", "dim"))
     for _ in range(_ASK_TRIES):
         try:
-            answer = input(f"{prompt}{shown}: ").strip()
+            answer = input(paint("> ", "cyan")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(130)
         if answer:
+            print()
             return answer
         if default is not None:
+            print(f"  {paint(default, 'green')}\n")
             return default
+        print()
         log("an answer is required - the script does not choose for you", "WARN")
     log("three empty answers in a row - phase aborted", "ERROR")
     return ""
 
 
-def ask_choice(prompt: str, default: str, choices: tuple[str, ...]) -> str:
+def ask_choice(prompt: str, default: str, choices: tuple[str, ...], *,
+               hint: str = "") -> str:
+    variants = " / ".join(choices)
+    full_hint = f"{variants}" + (f"\n{hint}" if hint else "")
     for _ in range(_ASK_TRIES):
-        answer = ask(prompt, default).strip().lower()
+        answer = ask(prompt, default, hint=full_hint).strip().lower()
         if answer in choices:
             return answer
         log(f"expected one of {choices}", "WARN")
     return default
 
 
-def _ask_int(prompt: str, default: int) -> int:
-    """ask() plus parsing: an empty or non-numeric answer keeps *default*."""
+def parse_ctx(raw: str, default: int) -> int:
+    """Context from user input: "32768", "32k", "32000" -> multiple of 1024."""
+    text = str(raw).strip().lower().replace("_", "").replace(" ", "")
     try:
-        return int(ask(prompt, str(default)))
+        value = int(float(text[:-1]) * 1024) if text.endswith("k") else int(text)
     except ValueError:
         return default
+    rounded = max(1024, (value // 1024) * 1024)
+    if rounded != value:
+        warn(f"context {value} rounded down to {rounded}: llama-server needs a "
+             "multiple of 1024")
+    return rounded
 
 
-def _check_stop(args, message: str, level: str = "WARN") -> bool:
-    """True when a --check run must fail instead of mutating the machine."""
-    if not args.check:
-        return False
-    log(message, level)
-    return True
+def ctx_presets(ctx_max: int) -> list[int]:
+    """Ready-made context choices inside what actually fits, smallest first."""
+    picks = [p for p in CTX_PRESETS if p <= ctx_max]
+    if ctx_max >= MIN_CTX and ctx_max not in picks:
+        picks.append(ctx_max)
+    return picks or [MIN_CTX]
 
 
 def run(cmd: list[str], timeout: float = 30, *, input_text: str | None = None,
@@ -247,8 +351,6 @@ class Cache:
             return
         if path.exists():
             try:
-                # utf-8-sig: a BOM (PowerShell's `Set-Content -Encoding utf8`)
-                # must not throw the whole machine cache away.
                 self.data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if self.data.get("_version") != CACHE_VERSION:
                     log("cache version mismatch - starting empty", "WARN")
@@ -300,25 +402,31 @@ def url_candidates(url: str) -> list[str]:
     return [url, *(mirror + url for mirror in GH_MIRRORS)]
 
 
+def _candidate_attempts(url: str):
+    """Yield (url, tls_context): direct/mirrors, verified TLS first, then unverified."""
+    for cand in url_candidates(url):
+        for ctx_factory in (_verified_ctx, _unverified_ctx):
+            yield cand, ctx_factory
+
+
 def http_bytes(url: str, *, timeout: float = 60, first: int | None = None,
                progress: bool = False) -> bytes:
     """GET with fallbacks: candidate x (verified TLS, then unverified on cert errors)."""
     errors: list[str] = []
-    for cand in url_candidates(url):
-        for ctx_factory in (_verified_ctx, _unverified_ctx):
-            try:
-                req = urllib.request.Request(cand, headers={"User-Agent": UA})
-                with urllib.request.urlopen(req, timeout=timeout,
-                                            context=ctx_factory()) as resp:
-                    if first is not None:
-                        return resp.read(first)
-                    return _read_with_progress(resp, progress)
-            except ssl.SSLCertVerificationError as exc:
-                errors.append(f"{cand}: cert ({str(exc)[:60]})")
-                continue
-            except Exception as exc:                # noqa: BLE001
-                errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:60]})")
-                break
+    for cand, ctx_factory in _candidate_attempts(url):
+        try:
+            req = urllib.request.Request(cand, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=timeout,
+                                        context=ctx_factory()) as resp:
+                if first is not None:
+                    return resp.read(first)
+                return _read_with_progress(resp, progress)
+        except ssl.SSLCertVerificationError as exc:
+            errors.append(f"{cand}: cert ({str(exc)[:60]})")
+            continue
+        except Exception as exc:                # noqa: BLE001
+            errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:60]})")
+            break
     raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
 
 
@@ -330,6 +438,66 @@ def _progress_tail(got: int, total: int, speed: float) -> str:
     return f"{got // MIB} MiB {speed:5.1f} MiB/s"
 
 
+class Progress:
+    """Reports a long operation without guessing about the terminal.
+
+    In a real console the line is redrawn with \\r. Under mintty (Git Bash) or
+    any pipe sys.stdout.isatty() is False, so redrawing would produce nothing:
+    there a fresh line is printed every few seconds instead.
+    """
+
+    def __init__(self, label: str, total: int = 0, *, min_interval: float = 2.0):
+        self.label = label
+        self.total = total
+        self.tty = sys.stdout.isatty()
+        self.min_interval = min_interval
+        self._last = 0.0
+        self._t0 = time.monotonic()
+
+    def update(self, done: int, total: int | None = None) -> None:
+        if total:
+            self.total = total
+        now = time.monotonic()
+        if now - self._last < self.min_interval:
+            return
+        self._last = now
+        elapsed = max(0.001, now - self._t0)
+        speed = done / MIB / elapsed
+        if self.total:
+            text = (f"{self.label}: {done // MIB}/{self.total // MIB} MiB "
+                    f"({100.0 * done / self.total:4.1f}%) {speed:5.1f} MiB/s")
+        else:
+            text = f"{self.label}: {done // MIB} MiB {speed:5.1f} MiB/s"
+        self._write(text)
+
+    def finish(self, done: int, note: str = "") -> None:
+        elapsed = max(0.001, time.monotonic() - self._t0)
+        speed = done / MIB / elapsed
+        text = (f"{self.label}: {done // MIB} MiB in {elapsed:.0f}s "
+                f"({speed:.1f} MiB/s){note}")
+        if self.tty:
+            sys.stdout.write(f"\r    {text}\n")
+            sys.stdout.flush()
+        else:
+            print(f"    {text}", flush=True)
+
+    def _write(self, text: str) -> None:
+        if self.tty:
+            sys.stdout.write(f"\r    {text}")
+        else:
+            print(f"    {text}", flush=True)
+        sys.stdout.flush()
+
+
+def status(text: str, *, tty_suffix: str = "") -> None:
+    """One progress line for an operation without a byte counter."""
+    if sys.stdout.isatty():
+        sys.stdout.write(f"\r    {text}{tty_suffix}")
+        sys.stdout.flush()
+    else:
+        print(f"    {text}", flush=True)
+
+
 def download_to(url: str, dest: Path, *, timeout: float = 900,
                 progress: bool = True) -> int:
     """Download to a file with Range resume. Returns the final size.
@@ -339,46 +507,48 @@ def download_to(url: str, dest: Path, *, timeout: float = 900,
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     errors: list[str] = []
-    for cand in url_candidates(url):
-        for ctx_factory in (_verified_ctx, _unverified_ctx):
-            have = dest.stat().st_size if dest.exists() else 0
-            headers = {"User-Agent": UA}
-            if have:
-                headers["Range"] = f"bytes={have}-"
-                log(f"resuming at {have // MIB} MiB: {dest.name}")
-            try:
-                req = urllib.request.Request(cand, headers=headers)
-                with urllib.request.urlopen(req, timeout=timeout,
-                                            context=ctx_factory()) as resp:
-                    mode = "ab" if (have and resp.status == 206) else "wb"
-                    if mode == "wb":
-                        have = 0
-                    total = have + int(resp.headers.get("Content-Length") or 0)
-                    started = time.monotonic()
-                    got = have
-                    with dest.open(mode) as fh:
-                        while True:
-                            chunk = resp.read(1 << 20)
-                            if not chunk:
-                                break
-                            fh.write(chunk)
-                            got += len(chunk)
-                            if progress and sys.stdout.isatty():
-                                speed = (got - have) / MIB / max(
-                                    0.001, time.monotonic() - started)
-                                sys.stdout.write(
-                                    f"\r    {_progress_tail(got, total, speed)}")
-                                sys.stdout.flush()
-                    if progress and sys.stdout.isatty():
-                        sys.stdout.write("\n")
-                        sys.stdout.flush()
-                    return dest.stat().st_size
-            except ssl.SSLCertVerificationError as exc:
-                errors.append(f"{cand}: cert ({str(exc)[:60]})")
-                continue
-            except Exception as exc:                # noqa: BLE001
-                errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:70]})")
-                break
+    for cand, ctx_factory in _candidate_attempts(url):
+        have = dest.stat().st_size if dest.exists() else 0
+        headers = {"User-Agent": UA}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+            log(f"resuming at {have // MIB} MiB: {dest.name}")
+        try:
+            req = urllib.request.Request(cand, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout,
+                                        context=ctx_factory()) as resp:
+                mode = "ab" if (have and resp.status == 206) else "wb"
+                if mode == "wb":
+                    have = 0
+                total = have + int(resp.headers.get("Content-Length") or 0)
+                bar = Progress(dest.name, total) if progress else None
+                if bar:
+                    bar.update(have, total)
+                got = have
+                with dest.open(mode) as fh:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        got += len(chunk)
+                        if bar:
+                            bar.update(got)
+                if bar:
+                    bar.finish(got)
+                return dest.stat().st_size
+        except ssl.SSLCertVerificationError as exc:
+            errors.append(f"{cand}: cert ({str(exc)[:60]})")
+            continue
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and dest.exists():
+                log(f"{dest.name} is already complete")
+                return dest.stat().st_size
+            errors.append(f"{cand}: HTTP {exc.code}")
+            break
+        except Exception as exc:                    # noqa: BLE001
+            errors.append(f"{cand}: {type(exc).__name__} ({str(exc)[:70]})")
+            break
     raise RuntimeError("; ".join(errors[-4:]) or "no candidates")
 
 
@@ -405,7 +575,7 @@ def _read_with_progress(resp, progress: bool) -> bytes:
 
 def http_json(url: str, *, timeout: float = 20) -> dict | None:
     try:
-        raw = http_bytes(url, timeout=timeout)
+        raw = http_bytes(url, timeout=timeout, first=None)
         return json.loads(raw.decode("utf-8"))
     except Exception as exc:                        # noqa: BLE001
         log(f"json fetch failed {url}: {str(exc)[:160]}", "WARN")
@@ -492,10 +662,29 @@ def _gguf_done(kv: dict) -> bool:
         return False
     has_heads = bool({f"{arch}.attention.head_count_kv",
                       f"{arch}.attention.head_count"} & kv.keys())
-    has_dims = ((f"{arch}.attention.key_length" in kv
-                 and f"{arch}.attention.value_length" in kv)
-                or f"{arch}.embedding_length" in kv)
+    has_dims = (f"{arch}.attention.key_length" in kv
+                and f"{arch}.attention.value_length" in kv) \
+        or f"{arch}.embedding_length" in kv
     return has_heads and has_dims
+
+
+# Arrays small enough to hold per-layer geometry. Everything else stays skipped.
+_KV_ARRAY_SUFFIXES = ("attention.head_count_kv", "attention.sliding_window_pattern",
+                      "attention.sliding_window")
+_ARRAY_CAP = 1024
+
+
+def _gguf_array(fh, etype: int, count: int) -> list | None:
+    if count > _ARRAY_CAP or etype not in (BOOL, *set(_FIXED)):
+        return None
+    values = []
+    for _ in range(count):
+        if etype == BOOL:
+            values.append(bool(struct.unpack("<B", fh.read(1))[0]))
+        else:
+            fmt, size = _FIXED[etype]
+            values.append(struct.unpack(fmt, fh.read(size))[0])
+    return values
 
 
 def _gguf_parse(fh, max_pairs: int = 4096,
@@ -520,6 +709,16 @@ def _gguf_parse(fh, max_pairs: int = 4096,
             if key == "tokenizer.chat_template":
                 kv[key] = True
                 _gguf_skip(fh, vtype)
+            elif vtype == ARR and key.endswith(_KV_ARRAY_SUFFIXES):
+                etype = struct.unpack("<I", fh.read(4))[0]
+                count = struct.unpack("<Q", fh.read(8))[0]
+                values = _gguf_array(fh, etype, count)
+                if values is None:
+                    # Unsupported array: always walk past it, or the stream desyncs.
+                    for _ in range(count):
+                        _gguf_skip(fh, etype)
+                else:
+                    kv[key] = values
             elif interesting and vtype != ARR:
                 kv[key] = _gguf_value(fh, vtype)
             else:
@@ -554,7 +753,12 @@ def _gguf_summary(kv: dict, version: int) -> dict:
         value = kv.get(f"{layer}.{name}") if layer else None
         return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
+    def arr(name):
+        value = kv.get(f"{layer}.{name}") if layer else None
+        return value if isinstance(value, list) and value else None
+
     head_count = num("attention.head_count")
+    head_kv = kv.get(f"{layer}.attention.head_count_kv") if layer else None
     return {
         "gguf_version": version,
         "arch": arch,
@@ -562,11 +766,17 @@ def _gguf_summary(kv: dict, version: int) -> dict:
         "ctx_train": num("context_length"),
         "block_count": num("block_count"),
         "head_count": head_count,
-        "head_count_kv": num("attention.head_count_kv") or head_count,
+        # scalar for the common case, per-layer list for hybrid models
+        "head_count_kv": head_kv if isinstance(head_kv, list) else (head_kv or head_count),
+        "head_count_kv_layers": head_kv if isinstance(head_kv, list) else None,
         "key_length": num("attention.key_length"),
         "value_length": num("attention.value_length"),
+        "key_length_swa": num("attention.key_length_swa"),
+        "value_length_swa": num("attention.value_length_swa"),
         "embedding_length": num("embedding_length"),
         "sliding_window": num("attention.sliding_window"),
+        "swa_pattern": arr("attention.sliding_window_pattern"),
+        "shared_kv_layers": num("attention.shared_kv_layers"),
         "full_attention_interval": num("full_attention_interval"),
         "has_chat_template": bool(kv.get("tokenizer.chat_template")),
     }
@@ -633,7 +843,7 @@ def local_models() -> list[dict]:
     found: list[dict] = []
     if MODELS_DIR.is_dir():
         for path in sorted(MODELS_DIR.rglob("*.gguf")):
-            if path.name.startswith("mmproj-") or path.suffix == ".part":
+            if path.name.startswith("mmproj-"):
                 continue
             if not gguf_file_ok(path):
                 continue
@@ -652,20 +862,22 @@ _GPU_FREE: int | None = None
 _GPU_TOTAL: int | None = None
 
 
+def _gpu_snapshot() -> tuple[int, int]:
+    """(free, total) in one nvidia-smi call, cached for the whole run."""
+    global _GPU_FREE, _GPU_TOTAL
+    if _GPU_FREE is None or _GPU_TOTAL is None:
+        _GPU_FREE, _GPU_TOTAL = gpu_usage_mib()
+    return _GPU_FREE, _GPU_TOTAL
+
+
 def gpu_free_mib() -> int:
-    """Free VRAM. nvidia-smi is called once per run (~1s)."""
-    global _GPU_FREE
-    if _GPU_FREE is None:
-        _GPU_FREE = gpu_usage_mib()[0]
-    return _GPU_FREE
+    """Free VRAM."""
+    return _gpu_snapshot()[0]
 
 
 def gpu_total_mib() -> int:
     """Total VRAM of the card (not what is free right now)."""
-    global _GPU_TOTAL
-    if _GPU_TOTAL is None:
-        _GPU_TOTAL = gpu_usage_mib()[1]
-    return _GPU_TOTAL
+    return _gpu_snapshot()[1]
 
 
 def gpu_usage_mib() -> tuple[int, int]:
@@ -692,60 +904,157 @@ def gpu_name() -> str:
     return out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
 
 
-def kv_bytes_per_token(meta: dict) -> tuple[float, float, bool]:
-    """(bytes per token, constant MiB overhead, whether the math is exact).
+def vram_processes() -> list[tuple[str, int | None]]:
+    """Processes holding VRAM: (name, MiB), merged by name, biggest first.
 
-    Exact only for gemma4: measured in diff01.md. Hybrid attention (sliding
-    window, linear attention) is not estimated at all.
+    WDDM often hides the size ([N/A]); that is shown as "?" instead of dropping
+    the row, because the name is still useful.
     """
-    arch = (meta.get("arch") or "").lower()
-    if arch.startswith("gemma4"):
-        # 4 global layers at 16 KiB/token; SWA layers add a fixed 40 MiB.
-        return 16 * 1024.0, 40.0, True
-    if meta.get("full_attention_interval") or meta.get("sliding_window"):
-        return 0.0, 0.0, False          # hybrid attention: the formula does not hold
+    if not which_exe("nvidia-smi"):
+        return []
+    rc, out = run(["nvidia-smi", "--query-compute-apps=process_name,used_memory",
+                   "--format=csv,noheader"], timeout=15)
+    if rc != 0 or not out.strip():
+        return []
+    merged: dict[str, int | None] = {}
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if not parts or not parts[0]:
+            continue
+        name = Path(parts[0]).name if parts[0] != "[N/A]" else "?"
+        used = None
+        digits = re.sub(r"[^0-9]", "", parts[1]) if len(parts) > 1 else ""
+        if digits:
+            used = int(digits)
+        if name in merged and used and merged[name]:
+            merged[name] += used
+        else:
+            merged[name] = merged.get(name) or used
+    return sorted(merged.items(), key=lambda item: -(item[1] or 0))
+
+
+def show_vram() -> None:
+    """How much VRAM is free and who holds the rest."""
+    free, total = gpu_free_mib(), gpu_total_mib()
+    if not total:
+        return
+    busy = total - free
+    print()
+    print("  " + paint(f"VRAM  {free} MiB free of {total} ({busy} MiB in use)", "bold"))
+    if busy <= 512:
+        return
+    processes = vram_processes()
+    if not processes:
+        print("  " + paint("no process list available (WDDM hides it); close "
+                           "browsers, launchers and games", "dim"))
+        return
+    sized = [(name, used) for name, used in processes if used]
+    if sized:
+        show_table(["process", "memory"],
+                   [[name, f"{used} MiB"] for name, used in sized[:8]], "<>")
+        return
+    # WDDM often hides per-process memory: names alone still tell the story.
+    names = ", ".join(name for name, _ in processes[:8])
+    print("  " + paint(f"held by: {names}", "dim"))
+
+
+def kv_profile(meta: dict) -> dict:
+    """Per-layer KV geometry straight from GGUF metadata. No architecture switch.
+
+    The exact number of layers that own KV is not written in the file for hybrid
+    or shared-KV models, so the result is a range:
+      lo - only the layers the metadata marks as full attention own KV, minus the
+           shared ones (a lower bound);
+      hi - every layer with KV heads owns full KV (an upper bound).
+    Windowed layers add a fixed overhead instead of per-token growth.
+    """
     blocks = meta.get("block_count")
-    heads = meta.get("head_count_kv") or meta.get("head_count")
+    heads = meta.get("head_count_kv_layers") or meta.get("head_count_kv") \
+        or meta.get("head_count")
+    if not blocks or not heads:
+        return {"ok": False, "reason": "block_count or head_count missing in GGUF"}
+    blocks = int(blocks)
+    if not isinstance(heads, list):
+        heads = [heads] * blocks
+    pattern = meta.get("swa_pattern") or []
+    window = meta.get("sliding_window") or 0
+    shared = int(meta.get("shared_kv_layers") or 0)
     klen = meta.get("key_length")
     vlen = meta.get("value_length")
-    if not blocks or not heads:
-        return 0.0, 0.0, False
     if not klen or not vlen:
         embed = meta.get("embedding_length")
-        head_count = meta.get("head_count") or heads
-        if not embed or not head_count:
-            return 0.0, 0.0, False
-        klen = vlen = embed / head_count
-    # K and V, fp16, on every layer with KV heads.
-    return 2.0 * blocks * heads * (klen + vlen) * 2.0, 0.0, False
+        biggest = max([h for h in heads if h] or [0])
+        if not embed or not biggest:
+            return {"ok": False, "reason": "key/value length missing in GGUF"}
+        klen = vlen = embed / biggest
+    klen_swa = meta.get("key_length_swa") or klen
+    vlen_swa = meta.get("value_length_swa") or vlen
+
+    def layer_bytes(count: float, swa: bool) -> float:
+        k = klen_swa if swa else klen
+        v = vlen_swa if swa else vlen
+        return 2.0 * count * (k + v) * 2.0
+
+    owners = [i for i, h in enumerate(heads) if h]
+    windowed = [i for i in owners if i < len(pattern) and pattern[i] and window]
+    windowed_set = set(windowed)
+    full = [i for i in owners if i not in windowed_set]
+
+    assumptions = []
+    if not pattern:
+        assumptions.append("sliding-window pattern not in metadata")
+    if shared:
+        assumptions.append(f"{shared} layers share KV, the rule is not in metadata")
+    if not owners:
+        return {"ok": False, "reason": "no layer carries KV heads"}
+
+    keep = max(1, len(full) - shared) if full else 1
+    per_token_lo = sum(layer_bytes(heads[i], False) for i in full[:keep]) \
+        or layer_bytes(1, False)
+    per_token_hi = sum(layer_bytes(heads[i], False) for i in full) or per_token_lo
+    overhead_mib = sum(layer_bytes(heads[i], True) * window
+                       for i in windowed) / MIB
+    return {"ok": True, "per_token_lo": per_token_lo, "per_token_hi": per_token_hi,
+            "overhead_mib": overhead_mib, "assumptions": assumptions,
+            "windowed_layers": len(windowed)}
 
 
 def plan_context(meta: dict, weights_mib: int, free_mib: int,
                  buffer_mib: int = BUFFER_MIB) -> dict:
-    per_token, overhead_mib, exact = kv_bytes_per_token(meta)
-    plan = {"per_token_kib": per_token / 1024.0, "overhead_mib": overhead_mib,
-            "exact": exact, "estimable": per_token > 0, "weights_mib": weights_mib,
-            "free_mib": free_mib, "buffer_mib": buffer_mib, "ctx_max": 0,
-            "ctx_train": meta.get("ctx_train"), "reason": ""}
-    if per_token <= 0:
-        plan["reason"] = "KV not estimable: hybrid attention or missing GGUF fields"
+    """Context range that fits: ctx_safe (lower bound) .. ctx_max (upper bound)."""
+    profile = kv_profile(meta)
+    plan = {"estimable": bool(profile.get("ok")), "buffer_mib": buffer_mib,
+            "weights_mib": weights_mib, "free_mib": free_mib, "ctx_train":
+            meta.get("ctx_train"), "ctx_safe": 0, "ctx_max": 0,
+            "limited_by": "", "reason": profile.get("reason", ""),
+            "assumptions": profile.get("assumptions", []),
+            "overhead_mib": profile.get("overhead_mib", 0.0),
+            "per_token_lo_kib": profile.get("per_token_lo", 0.0) / 1024,
+            "per_token_hi_kib": profile.get("per_token_hi", 0.0) / 1024}
+    if not profile.get("ok"):
         return plan
-    room_mib = free_mib - weights_mib - buffer_mib - overhead_mib
+    room_mib = free_mib - weights_mib - buffer_mib - profile["overhead_mib"]
     if room_mib <= 0:
         plan["reason"] = (f"weights {weights_mib} MiB + buffers {buffer_mib} MiB + "
-                          f"overhead {overhead_mib:.0f} MiB do not fit in {free_mib} MiB")
+                          f"windowed state {profile['overhead_mib']:.0f} MiB do not "
+                          f"fit into {free_mib} MiB")
         return plan
-    max_tokens = int(room_mib * MIB // per_token)
-    ctx = min(int(meta.get("ctx_train") or DEFAULT_CTX), max_tokens)
-    ctx = (ctx // 1024) * 1024
-    plan["ctx_max"] = ctx
+    ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
+
+    def to_ctx(per_token: float) -> int:
+        if per_token <= 0:
+            return ctx_train
+        return min(ctx_train, (int(room_mib * MIB // per_token) // 1024) * 1024)
+
+    plan["ctx_max"] = to_ctx(profile["per_token_lo"])          # optimistic
+    plan["ctx_safe"] = min(plan["ctx_max"], to_ctx(profile["per_token_hi"]))
+    plan["limited_by"] = "model" if plan["ctx_max"] >= ctx_train else "VRAM"
     return plan
 
 
 def fits_weights(meta: dict, weights_mib: int, free_mib: int) -> bool:
-    """Hard gate: do weights and buffers fit, ignoring KV."""
-    _, overhead_mib, _ = kv_bytes_per_token(meta)
-    return weights_mib + BUFFER_MIB + overhead_mib <= free_mib
+    """Hard gate: do the weights and buffers fit at all, ignoring KV?"""
+    return weights_mib + BUFFER_MIB <= free_mib
 
 
 # --------------------------------------------------------------------------- #
@@ -814,12 +1123,18 @@ def proc_cmdline(pid: int) -> str:
 
 
 def is_our_llama(pid: int, port: int) -> bool:
+    """Own process = image looks like llama AND the command line names this port.
+
+    An unreadable command line is NOT ownership: killing a foreign llama.cpp
+    process would be worse than leaving a stale one alone.
+    """
     image = proc_image(pid).lower()
     if "llama" not in image:
         return False
     cmdline = proc_cmdline(pid)
-    # Exact port token: "8090" must not match "--port 18090" in another process.
-    return not cmdline or re.search(rf"(?<!\d){int(port)}(?!\d)", cmdline) is not None
+    # An unreadable command line is not ownership; the port must be a whole
+    # token, so "8090" does not match a "--port 18090" command line.
+    return bool(cmdline) and re.search(rf"(?<!\d){int(port)}(?!\d)", cmdline) is not None
 
 
 def kill_pid(pid: int) -> bool:
@@ -869,13 +1184,63 @@ def recover_api_key(cache: Cache, port: int) -> str:
     return key
 
 
+def _recover_keyed_server(cache: Cache, port: int) -> str:
+    """If a token-protected llama-server listens on *port*, recover its token."""
+    status, _, _ = _http_json(port, "/v1/models", timeout=2, auth=False)
+    if status not in (401, 403):
+        return ""
+    return recover_api_key(cache, port)
+
+
+def _ensure_server_key(cache: Cache, port: int) -> str:
+    """Set _API_KEY to a token the live server accepts, if it has one.
+
+    /health is public, so "the server is up" does not mean our token is right.
+    A rejected or missing token is recovered from the server's command line.
+    """
+    global _API_KEY
+    key = str(cache.get("api_key") or "")
+    if key:
+        auth, _ = server_auth_state(port)
+        if auth in ("keyed", "open"):
+            _API_KEY = key
+            return key
+    recovered = _recover_keyed_server(cache, port)
+    if recovered:
+        _API_KEY = recovered
+        return recovered
+    return key
+
+
+def _stop_our_server(cache: Cache, port: int) -> bool:
+    """Kill the llama-server we started earlier and wait for the port to free."""
+    pid = cache.get("server_pid")
+    if not (pid and is_our_llama(int(pid), port)):
+        log("the process on this port is foreign - not killing it. Stop it "
+            "manually or change the port", "ERROR")
+        return False
+    listening = pid_on_port(port)
+    if listening is not None and listening != int(pid):
+        log(f"port {port} is actually held by pid {listening}, not by the cached "
+            f"pid {pid} - not killing anything", "ERROR")
+        return False
+    kill_pid(int(pid))
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if port_state(port)[0]:
+            return True
+        time.sleep(0.5)
+    log("the port is still busy after the server was stopped", "ERROR")
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Phase: python + venv
 # --------------------------------------------------------------------------- #
 
 def _python_ok(exe: str) -> tuple[bool, str]:
-    if (sys.platform == "win32" and Path(exe).exists()
-            and Path(exe).suffix.lower() != ".exe"):
+    if sys.platform == "win32" and Path(exe).exists() \
+            and Path(exe).suffix.lower() != ".exe":
         return False, f"not a PE binary: {exe}"
     rc, out = run([exe, "-c",
                    "import sys; print('.'.join(map(str, sys.version_info[:3])));"
@@ -951,8 +1316,8 @@ def requirements_text() -> str:
 def ensure_requirements(venv_python: Path) -> None:
     if not requirements_text():
         return
-    pip = (venv_python.with_name("pip.exe") if sys.platform == "win32"
-           else venv_python.with_name("pip"))
+    pip = venv_python.with_name("pip.exe") if sys.platform == "win32" \
+        else venv_python.with_name("pip")
     log("installing requirements.txt into the venv")
     rc, out = run([str(pip), "install", "-r", str(REPO_ROOT / "requirements.txt")],
                   timeout=900)
@@ -962,24 +1327,6 @@ def ensure_requirements(venv_python: Path) -> None:
 
 def venv_python_path() -> Path:
     return VENV_DIR / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-
-
-def system_python(cache: Cache) -> str:
-    """The validated system interpreter: the cache value or the one running setup."""
-    python = cache.get("python")
-    return python if python and Path(python).exists() else sys.executable
-
-
-def world_python(cache: Cache) -> str:
-    """The interpreter that runs a world: the venv if usable, else system python.
-
-    A venv inside a Low-labelled directory runs as Low and can neither write
-    worlds nor reach Docker; such a venv is marked venv_unusable.
-    """
-    venv = cache.get("venv")
-    if cache.get("venv_unusable") or not venv:
-        return system_python(cache)
-    return str(venv)
 
 
 def _probe_writable(worlds: Path, python: str, tag: str) -> str:
@@ -1006,8 +1353,8 @@ def _venv_docker_problem(venv_python: Path, cache: Cache) -> str:
     """Can this interpreter's children reach the Docker daemon? Empty = yes.
 
     A Low-integrity venv cannot open the Docker named pipe even when the daemon
-    runs, because Windows gives the child process min(token, file) integrity.
-    Permission denied is conclusive; a stopped daemon is not the venv's fault.
+    runs; "permission denied" is conclusive, a stopped daemon is not the venv's
+    fault.
     """
     docker = cache.get("docker") or find_docker()
     if not docker or not Path(str(docker)).exists():
@@ -1020,9 +1367,10 @@ def _venv_docker_problem(venv_python: Path, cache: Cache) -> str:
                    "--format", "{{.Server.Version}}"], timeout=40)
     if rc == 0:
         return ""
-    if _access_denied(out):
+    lowered = out.lower()
+    if "permission denied" in lowered or "access is denied" in lowered:
         return "venv cannot reach the Docker named pipe (permission denied)"
-    return ""                       # daemon down or another cause: not the venv
+    return ""
 
 
 def _venv_worlds_problem(venv_python: Path, cache: Cache) -> str:
@@ -1030,9 +1378,8 @@ def _venv_worlds_problem(venv_python: Path, cache: Cache) -> str:
 
     Windows creates a process with integrity min(user, file). A venv created
     inside a Low-labelled directory inherits the label, so its python runs as
-    Low: it cannot write to Medium directories (WinError 5) and cannot reach
-    Docker. The worlds directory itself inherits Low, so the write probe alone
-    is not enough - the Docker probe is the decisive one.
+    Low and cannot write to normal directories (WinError 5) or reach Docker.
+    The worlds directory inherits Low too, so the Docker probe is decisive.
     """
     worlds = REPO_ROOT / worldlib.WORLDS_DIR
     problem = _probe_writable(worlds, str(venv_python), "venv")
@@ -1056,7 +1403,8 @@ def phase_python(cache: Cache, args) -> str:
         ok, info = _python_ok(sys.executable)
         found = info if ok else find_python()
         if not found:
-            if _check_stop(args, "python 3.10+ not found", "ERROR"):
+            if args.check:
+                log("python 3.10+ not found", "ERROR")
                 return "fail"
             found = install_python()
             if not found:
@@ -1092,10 +1440,12 @@ def phase_python(cache: Cache, args) -> str:
                 log(f"venv: {info}")
                 return status
         else:
-            log("venv is broken - recreating", "WARN")
-            shutil.rmtree(VENV_DIR, ignore_errors=True)
-    if _check_stop(args, "venv is missing (it will be created in a normal run)"):
-        return "fail"
+            log("venv is broken", "WARN")
+            if not args.check:
+                shutil.rmtree(VENV_DIR, ignore_errors=True)
+    if args.check:
+        log("venv is missing or broken (a normal run will create it)", "WARN")
+        return "todo"
 
     log(f"creating venv: {VENV_DIR}")
     rc, out = run([python, "-m", "venv", str(VENV_DIR)], timeout=300)
@@ -1141,8 +1491,7 @@ def find_docker() -> str | None:
     exe = which_exe("docker")
     if exe:
         return exe
-    typical = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
-    return str(typical) if typical.is_file() else None
+    return str(DOCKER_EXE_TYPICAL) if DOCKER_EXE_TYPICAL.is_file() else None
 
 
 def docker_exe(cache: Cache) -> str:
@@ -1152,20 +1501,15 @@ def docker_exe(cache: Cache) -> str:
 
 def install_docker_desktop() -> str | None:
     """Install Docker Desktop via winget. Windows asks for UAC - cannot be bypassed."""
-    answer = ask_choice("Docker Desktop not found. Install it via winget? (y/n)", "y",
-                        ("y", "n"))
+    answer = ask_choice(
+        "Install Docker Desktop?", "y", ("y", "n"),
+        hint="y - winget install Docker.DockerDesktop (~500 MiB, Windows asks for UAC)\n"
+             "n - stop and install it yourself from docker.com")
     if answer != "y":
         return None
     if not winget_install("Docker.DockerDesktop", timeout=1800):
         return None
-    exe = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
-    return str(exe) if exe.is_file() else find_docker()
-
-
-def _access_denied(text: str) -> bool:
-    """Windows reports a blocked Docker named pipe as one of these errors."""
-    lowered = text.lower()
-    return "permission denied" in lowered or "access is denied" in lowered
+    return str(DOCKER_EXE_TYPICAL) if DOCKER_EXE_TYPICAL.is_file() else find_docker()
 
 
 def docker_state(docker: str) -> tuple[str, str]:
@@ -1179,10 +1523,10 @@ def docker_state(docker: str) -> tuple[str, str]:
     if sys.platform == "win32" and Path(docker).suffix.lower() != ".exe":
         return "down", f"refusing to run a non-exe: {docker}"
     rc, out = run([docker, "version", "--format", "{{.Server.Version}}"], timeout=25)
-    lowered = out.lower()
-    if rc == 0 and out.strip() and "error during connect" not in lowered:
+    if rc == 0 and out.strip() and "error during connect" not in out.lower():
         return "up", out.strip()
-    if _access_denied(out):
+    lowered = out.lower()
+    if "permission denied" in lowered or "access is denied" in lowered:
         return "denied", out.strip()
     return "down", out.strip()
 
@@ -1194,10 +1538,11 @@ def docker_alive(docker: str) -> bool:
 def start_docker_desktop(cache: Cache, args) -> bool:
     desktop = cache.get("docker_desktop")
     if not desktop or not Path(desktop).exists():
-        typical = Path("C:/Program Files/Docker/Docker/Docker Desktop.exe")
-        desktop = str(typical) if typical.is_file() else ""
+        desktop = str(DOCKER_DESKTOP_TYPICAL) if DOCKER_DESKTOP_TYPICAL.is_file() else ""
         if not desktop:
-            desktop = ask("Path to Docker Desktop.exe", "") or ""
+            desktop = ask("Path to Docker Desktop.exe",
+                  hint="a full path, for example "
+                       "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe") or ""
             path = normalize_path(desktop)
             desktop = str(path) if path else ""
         if not desktop:
@@ -1213,31 +1558,34 @@ def start_docker_desktop(cache: Cache, args) -> bool:
         log(f"start failed: {exc}", "ERROR")
         return False
     docker = cache.get("docker")
-    for i in range(24):
+    for i in range(60):
         time.sleep(5)
         if docker_alive(docker):
             log(f"daemon is up after {(i + 1) * 5}s")
             return True
-        sys.stdout.write(f"\r    waiting for the daemon... {(i + 1) * 5}s")
-        sys.stdout.flush()
+        if sys.stdout.isatty():
+            sys.stdout.write("\n")
+        status(f"waiting for the Docker daemon... {(i + 1) * 5}s")
     sys.stdout.write("\n")
-    log("daemon did not come up within 120s", "ERROR")
-    log("start Docker Desktop manually from the Start menu: accept the admin "
-        "prompt or the WSL update if it appears, then rerun setup", "ERROR")
+    log("daemon did not come up within 300s", "ERROR")
+    log("on a fresh install Docker Desktop may first ask for the WSL2 update or "
+        "a licence: answer it, then rerun setup", "ERROR")
     return False
 
 
 def phase_docker(cache: Cache, args) -> str:
     status = "ok"
+    was_known = bool(cache.get("docker"))
     docker = cache.get("docker")
     if not (docker and Path(docker).exists() and Path(docker).suffix.lower() == ".exe"):
         if docker:
             log(f"cached docker is not an exe ({docker}) - searching again", "WARN")
         found = find_docker()
         if not found:
-            if _check_stop(args, "docker.exe not found (a normal run would "
-                                 "offer to install it)"):
-                return "fail"
+            if args.check:
+                log("docker.exe not found (a normal run would offer to install it)",
+                    "WARN")
+                return "todo"
             found = install_docker_desktop()
             if not found:
                 log("Docker Desktop is not installed - install it from docker.com "
@@ -1245,16 +1593,20 @@ def phase_docker(cache: Cache, args) -> str:
                 return "fail"
         cache.set("docker", found)
         docker = found
-        status = "fixed"
+        # Installing is a real change; merely finding an existing path is not.
+        if not was_known:
+            status = "fixed"
         log(f"docker: {docker}")
 
     state, detail = docker_state(docker)
     if state == "denied":
         log(f"Docker is running, but its pipe is not reachable: {detail[:200]}",
             "ERROR")
-        log("this is an environment restriction (permissions/sandbox), not a "
-            "Docker setting; the docker phase and smoke only work where the pipe "
-            "is reachable", "ERROR")
+        log("usual causes: the user is not in the 'docker-users' group, Docker "
+            "Desktop runs elevated while this shell does not, or a sandbox "
+            "blocks the named pipe", "ERROR")
+        log("check the group with: net localgroup docker-users; after adding "
+            "yourself sign out and in again", "ERROR")
         return "fail"
     if state != "up":
         log("the Docker daemon does not respond", "WARN")
@@ -1262,8 +1614,10 @@ def phase_docker(cache: Cache, args) -> str:
             return "fail"
         consent = cache.get("docker_autostart_ok")
         if consent is None:
-            answer = ask_choice("Docker Desktop is not running. Start it? (y/n)", "y",
-                                ("y", "n"))
+            answer = ask_choice(
+                "Start Docker Desktop?", "y", ("y", "n"),
+                hint="y - start it detached and wait up to 300 s for the daemon\n"
+                     "n - stop and start it yourself")
             if answer != "y":
                 log("start Docker Desktop and rerun setup", "ERROR")
                 return "fail"
@@ -1282,9 +1636,13 @@ def phase_docker(cache: Cache, args) -> str:
 
     rc, _ = run([docker, "image", "inspect", IMAGE], timeout=20)
     if rc != 0:
-        if _check_stop(args, f"the {IMAGE} image is missing (a normal run would pull it)"):
+        if args.check:
+            log(f"the {IMAGE} image is missing (a normal run would pull it)", "WARN")
             return "fail"
-        answer = ask_choice(f"Pull the {IMAGE} image (~30 MB)? (y/n)", "y", ("y", "n"))
+        answer = ask_choice(
+            f"Pull the {IMAGE} image?", "y", ("y", "n"),
+            hint="y - about 30 MiB, one time\n"
+                 "n - skip; the first run of a world will fail without it")
         if answer != "y":
             return "fail"
         log(f"pulling {IMAGE}")
@@ -1331,21 +1689,52 @@ def find_llama(cache: Cache) -> tuple[list[str] | None, str]:
     return None, "not found"
 
 
+_WIN_CUDA_ASSET = re.compile(r"^llama-.+-bin-win-cu(?:da-)?\d+(?:\.\d+)?-x64\.zip$")
+
+
+def _has_win_cuda(release: dict) -> bool:
+    """Does this release ship a Windows CUDA build at all?"""
+    return any(_WIN_CUDA_ASSET.match(a.get("name", ""))
+               for a in (release.get("assets") or []))
+
+
 def llama_release() -> dict | None:
-    """Latest release from api.github.com (directly or through a mirror)."""
-    data = http_json(GH_API)
-    return data if isinstance(data, dict) and data.get("assets") is not None else None
+    """The newest release that actually contains Windows CUDA binaries.
+
+    `releases/latest` is not that release: llama.cpp publishes a nightly tag
+    there (v1.1.0 in December 2026) whose only asset is nightly-tag.txt.
+    Binaries live under bNNNNN tags, so the list has to be walked.
+    """
+    latest = http_json(GH_API)
+    if isinstance(latest, dict) and _has_win_cuda(latest):
+        return latest
+    if isinstance(latest, dict):
+        log(f"the latest release ({latest.get('tag_name')}) has no Windows CUDA "
+            "binaries - looking through the release list", "WARN")
+    releases = http_json(GH_RELEASES)
+    if isinstance(releases, list):
+        for release in releases:
+            if isinstance(release, dict) and _has_win_cuda(release):
+                log(f"using release {release.get('tag_name')}", "WARN")
+                return release
+    return None
 
 
-def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, str]:
-    """(main, cudart, cuda). Prefer 12.x: driver 560 supports it.
+def pick_llama_assets(release: dict | None, tag: str,
+                      max_cuda: str | None = None) -> tuple[str, str | None, str]:
+    """(main, cudart, cuda). Prefer 12.x: an old driver cannot load a new runtime.
 
-    Without a release (api.github.com is unreachable) the asset names are
-    built from the template.
+    max_cuda (for example "12.6") comes from nvidia-smi: builds above it are
+    skipped, otherwise llama-server dies at start with a DLL error.
+    Without a release (api.github.com is unreachable) asset names are built
+    from the template.
     """
     names = [a.get("name", "") for a in (release or {}).get("assets", [])]
     main_re = re.compile(r"^llama-.+-bin-win-cu(?:da-)?(\d+(?:\.\d+)?)-x64\.zip$")
     cudart_re = re.compile(r"^cudart-.*win-cu(?:da-)?(\d+(?:\.\d+)?)-x64\.zip$")
+
+    def _ver(text: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in text.split(".")[:2])
 
     def best(regex) -> tuple[str, str] | None:
         options = []
@@ -1355,16 +1744,29 @@ def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, 
                 options.append((match.group(1), name))
         if not options:
             return None
+        if max_cuda:
+            limit = _ver(max_cuda)
+            compatible = [o for o in options if _ver(o[0]) <= limit]
+            if compatible:
+                options = compatible
+            else:
+                warn(f"the driver reports CUDA {max_cuda}, while every build here "
+                     f"needs more; picking the oldest one anyway")
         for pref in LLAMA_CUDA_PREF:
             for cuda, name in options:
                 if cuda == pref:
                     return cuda, name
-        options.sort(key=lambda item: [int(x) for x in item[0].split(".")])
+        options.sort(key=lambda item: _ver(item[0]))
         return options[0]
 
     main = best(main_re)
     if main is None:
-        cuda = LLAMA_CUDA_PREF[0]
+        # The template is only used when the API is unreachable at all. Pick the
+        # CUDA version from the preferred list, not the driver's: asset names
+        # exist only for the versions llama.cpp actually publishes (12.4, 13.5).
+        cuda = next((c for c in LLAMA_CUDA_PREF
+                     if not max_cuda or _ver(c) <= _ver(max_cuda)),
+                    LLAMA_CUDA_PREF[0])
         return (f"llama-{tag}-bin-win-cuda-{cuda}-x64.zip",
                 f"cudart-llama-bin-win-cuda-{cuda}-x64.zip", cuda)
     cuda, main_name = main
@@ -1373,12 +1775,44 @@ def pick_llama_assets(release: dict | None, tag: str) -> tuple[str, str | None, 
     return main_name, cudart_name, cuda
 
 
+def driver_cuda_version() -> str | None:
+    """The CUDA version the installed driver supports ("12.6" from nvidia-smi)."""
+    if not which_exe("nvidia-smi"):
+        return None
+    rc, out = run(["nvidia-smi"], timeout=20)
+    if rc != 0:
+        return None
+    match = re.search(r"CUDA Version:\s*(\d+\.\d+)", out)
+    return match.group(1) if match else None
+
+
+def need_disk(path: Path, need_mib: int, what: str) -> bool:
+    """Enough free space for {what}? Walks up until an existing directory."""
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_mib = shutil.disk_usage(probe).free // MIB
+    except OSError:
+        return True                     # cannot tell - do not block the download
+    if free_mib < need_mib:
+        log(f"not enough disk space for {what}: {need_mib} MiB needed, "
+            f"{free_mib} MiB free at {probe}", "ERROR")
+        return False
+    return True
+
+
 def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
     release = llama_release()
     tag = (release or {}).get("tag_name") or cache.get("llama_tag") or PINNED_LLAMA_TAG
-    main_name, cudart_name, cuda = pick_llama_assets(release, tag)
+    max_cuda = driver_cuda_version()
+    main_name, cudart_name, cuda = pick_llama_assets(release, tag, max_cuda)
     if release is None:
         log(f"api.github.com is unreachable - using pinned build {tag}", "WARN")
+    if max_cuda:
+        log(f"the driver supports CUDA {max_cuda}; picking build cu{cuda}")
+    if not need_disk(TOOLS_DIR, 500 + 100, "the llama.cpp build"):
+        return None, "not enough disk space"
     base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}/"
     log(f"installing llama.cpp {tag} (cu{cuda}) into {TOOLS_DIR}")
 
@@ -1409,6 +1843,10 @@ def install_llama(cache: Cache, args) -> tuple[list[str] | None, str]:
 
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     if not fetch_zip(main_name):
+        log("if every mirror answered 403/404, this tag has no such asset: pass "
+            "--llama-tag <bXXXXX>, or install llama.cpp yourself and pass --llama "
+            "<path>, or use the release page "
+            "github.com/ggml-org/llama.cpp/releases", "ERROR")
         return None, "download failed"
     if cudart_name and not fetch_zip(cudart_name):
         warn(f"cudart ({cudart_name}) did not download - llama-server may miss "
@@ -1460,11 +1898,20 @@ def phase_llama(cache: Cache, args) -> str:
             return "ok"
         log(f"llama: {source}")
     else:
-        if _check_stop(args, "llama.cpp not found (a normal run would "
-                             "install it from GitHub)"):
+        if args.check:
+            log("llama.cpp not found (a normal run would install it from GitHub)",
+                "WARN")
+            return "todo"
+        if not which_exe("nvidia-smi") or not gpu_name():
+            log("no NVIDIA GPU found (nvidia-smi is missing or reports nothing). "
+                "Install the NVIDIA driver first: the CUDA build cannot run "
+                "without it, and only NVIDIA is supported", "ERROR")
             return "fail"
-        answer = ask_choice("llama.cpp not found. Install the CUDA build from "
-                            "GitHub? (y/n)", "y", ("y", "n"))
+        answer = ask_choice(
+            "Install the llama.cpp CUDA build?", "y", ("y", "n"),
+            hint="y - download from GitHub releases: the binary plus the CUDA runtime\n"
+                 f"    (~730 MiB total, one time, into {TOOLS_DIR.name}/)\n"
+                 "n - stop and install llama.cpp yourself, then rerun with --llama <path>")
         if answer != "y":
             log("llama.cpp is not installed. Download a CUDA build from "
                 "github.com/ggml-org/llama.cpp/releases and rerun setup", "ERROR")
@@ -1500,14 +1947,14 @@ def phase_llama(cache: Cache, args) -> str:
         log("no CUDA GPU found: only NVIDIA is supported", "ERROR")
         return "fail"
     cache.set("gpu_name", name)
-    total_mib = gpu_total_mib()
     if not free_mib:
         warn("free VRAM is unknown - the context has to be set manually")
     else:
+        total_mib = gpu_total_mib()
         busy = total_mib - free_mib
         log(f"GPU: {name}, {free_mib} MiB free of {total_mib} ({busy} MiB in use)")
     cache.set("vram_free_mib", free_mib)
-    cache.set("vram_total_mib", total_mib)
+    cache.set("vram_total_mib", gpu_total_mib())
     cache.set("ram_total_mib", ram_total_mib())
     cache.set("llama_exe", exe)
     cache.set("llama_subcmd", subcmd)
@@ -1593,6 +2040,9 @@ def download_hf(repo: str, quant: dict, cache: Cache) -> Path | None:
     part = target.with_suffix(target.suffix + ".part")
     url = f"https://huggingface.co/{repo}/resolve/main/{quant['file']}"
     have = part.stat().st_size // MIB if part.exists() else 0
+    missing_mib = max(1, quant["size_mib"] - have) + 1024
+    if not need_disk(target, missing_mib, quant["file"]):
+        return None
     log(f"downloading {quant['file']}: {quant['size_mib']} MiB"
         + (f" ({have} MiB present, resuming)" if have else ""))
     try:
@@ -1620,6 +2070,9 @@ def download_hf(repo: str, quant: dict, cache: Cache) -> Path | None:
 
 def phase_model(cache: Cache, args) -> str:
     cached = cache.get("model_path")
+    if _MODEL_REQUEST:
+        # An explicit --model NAME outranks the cache: the human asked for it.
+        cached = None
     if cached and Path(cached).exists() and gguf_file_ok(Path(cached)):
         record = model_record(Path(cached))
         log(f"model from setup.json: {Path(cached).name} ({record['size_mib']} MiB, "
@@ -1632,13 +2085,21 @@ def phase_model(cache: Cache, args) -> str:
 
     candidates = local_models()
     if candidates:
-        print("\n    Found locally (the choice is still yours):")
+        show_vram()
+        rows = []
         for i, cand in enumerate(candidates, 1):
             meta = cand["meta"]
-            print(f"    [{i}] {cand['label']}  |  {cand['source']}  |  "
-                  f"{cand['size_mib']} MiB  |  {meta.get('arch') or '?'}  |  "
-                  f"{_fit_verdict(cand['size_mib'], meta)}")
-            print(f"         {cand['path']}")
+            rows.append([i, cand["label"], cand["source"],
+                         f"{cand['size_mib']} MiB", meta.get("arch") or "?",
+                         _fit_verdict(cand["size_mib"], meta),
+                         _idle_verdict(cand["size_mib"], meta)])
+        print()
+        show_table(["#", "model", "source", "size", "arch", "now", "if idle"],
+                   rows, "><<>>><")
+        print()
+        print("  " + paint("paths", "bold"))
+        show_table(["#", "file"], [[i, cand["path"]]
+                                   for i, cand in enumerate(candidates, 1)])
 
     if args.check:
         log("no model in setup.json (a normal run would ask)", "WARN")
@@ -1647,8 +2108,10 @@ def phase_model(cache: Cache, args) -> str:
     # No default: the script does not choose a model for you. --model is
     # already the human's decision, passed as a flag.
     raw = _MODEL_REQUEST or ask(
-        "Model: a number from the list, a path to .gguf, or a name to search on HF "
-        "(Enter picks nothing)")
+        "Model to run",
+        hint="number - a model from the table above (no download)\n"
+             "path   - your own .gguf file\n"
+             "name   - search on HuggingFace; sharded files are skipped")
 
     if not raw.strip():
         log("no model selected - provide a number, a path or a name, otherwise "
@@ -1670,7 +2133,7 @@ def phase_model(cache: Cache, args) -> str:
         record = model_record(path)
         log(f"model: {path.name} ({record['size_mib']} MiB)")
         _store_model(cache, record)
-        return "fixed"
+        return "ok"
 
     return _model_from_hf(cache, args, raw)
 
@@ -1703,7 +2166,8 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
                 if meta.get("arch") else "header not read")
         print(f"    [{i}] {quant['file']}  |  {quant['size_mib']} MiB  |  "
               f"{arch}  |  {verdict}")
-    pick = ask("Quant: a number from the list (Enter picks nothing)")
+    pick = ask("Quant", hint="number - a quant from the table above\n"
+                             "the header was read only for the three smallest")
     index = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(shown) else 0
     quant = shown[index]
     if not quant.get("meta"):
@@ -1711,8 +2175,10 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
         quant["meta"] = meta
         print(f"    {quant['file']}: {quant['size_mib']} MiB, "
               f"{_fit_verdict(quant['size_mib'], meta)}")
-    answer = ask_choice(f"Download {quant['file']} ({quant['size_mib']} MiB)? (y/n)",
-                        "n", ("y", "n"))
+    answer = ask_choice(
+        f"Download {quant['file']}?", "n", ("y", "n"),
+        hint=f"y - {quant['size_mib']} MiB, resumable, sha256 verified\n"
+             "n - skip")
     if answer != "y":
         return "fail"
     target = download_hf(repo, quant, cache)
@@ -1725,28 +2191,43 @@ def _model_from_hf(cache: Cache, args, request: str) -> str:
     return "fixed"
 
 
+def _ctx_span(plan: dict) -> str:
+    """'5k-36k VRAM' - the range and what limits it."""
+    lo, hi = plan["ctx_safe"] // 1024, plan["ctx_max"] // 1024
+    hi_lim = plan["limited_by"]
+    if not lo or lo >= hi:
+        return f"{hi}k ({hi_lim})"
+    if hi_lim == "VRAM":
+        return f"{lo}k-{hi}k (VRAM)"
+    return f"{lo}k (VRAM) - {hi}k (model)"
+
+
 def _fit_verdict(size_mib: int, meta: dict) -> str:
-    """A hint for the human, not a decision: what would happen with this choice."""
+    """Short verdict for a table cell: what happens right now."""
     free = gpu_free_mib()
     if not free:
         return "VRAM unknown"
-    total = gpu_total_mib()
     if not fits_weights(meta, size_mib, free):
-        plan = plan_context(meta, size_mib, total or free)
-        if plan["estimable"] and plan["ctx_max"] >= MIN_CTX:
-            return (f"does not fit now, {plan['ctx_max'] // 1024}k on a free card")
         return "does not fit"
     plan = plan_context(meta, size_mib, free)
     if not plan["estimable"]:
-        return "fits, KV not estimated"
-    busy = total - free if total else 0
-    if plan["ctx_max"] < MIN_CTX and busy > 512:
-        return f"fits, but VRAM is busy ({busy} MiB) - close something"
+        return "fits, KV n/a"
     if plan["ctx_max"] < MIN_CTX:
         return "does not fit"
-    if plan["ctx_max"] < DEFAULT_CTX:
-        return f"ctx~{plan['ctx_max'] // 1024}k ({busy} MiB busy)"
-    return "fits in 128k"
+    return f"fits, {_ctx_span(plan)}"
+
+
+def _idle_verdict(size_mib: int, meta: dict) -> str:
+    """Short verdict for a table cell: context if nothing else used the card."""
+    total = gpu_total_mib()
+    if not total:
+        return "?"
+    plan = plan_context(meta, size_mib, total)
+    if not plan["estimable"]:
+        return "unknown"
+    if plan["ctx_max"] < MIN_CTX:
+        return "does not fit"
+    return _ctx_span(plan)
 
 
 def _store_model(cache: Cache, record: dict) -> None:
@@ -1758,6 +2239,9 @@ def _store_model(cache: Cache, record: dict) -> None:
     cache.set("model_has_template", meta.get("has_chat_template"))
     if record.get("sha256"):
         cache.set("model_sha256", record["sha256"])
+    else:
+        # A local GGUF must not inherit sha256/repo of a model cached earlier.
+        cache.drop("model_sha256", "model_repo")
     cache.set("model_fingerprint", model_fingerprint(record))
     if not meta.get("has_chat_template"):
         warn("the GGUF has no chat_template - tool calls will not work; an "
@@ -1767,40 +2251,6 @@ def _store_model(cache: Cache, record: dict) -> None:
 # --------------------------------------------------------------------------- #
 # Phase: port
 # --------------------------------------------------------------------------- #
-
-def _recover_keyed_server(cache: Cache, port: int) -> str:
-    """If a token-protected llama-server listens on *port*, recover its token.
-
-    Without setup.json a keyed server answers 401, which would otherwise look
-    like "port busy by something foreign" and lead to a second server fighting
-    for VRAM. We started that process, so its token is in its command line.
-    """
-    status, _, _ = _http_json(port, "/v1/models", timeout=2, auth=False)
-    if status not in (401, 403):
-        return ""
-    return recover_api_key(cache, port)
-
-
-def _ensure_server_key(cache: Cache, port: int) -> str:
-    """Set _API_KEY to a token the live server accepts, if it has one.
-
-    /health is public, so "the server is up" does not mean our token is right.
-    A stored token that the server rejects (or no token at all while the server
-    is keyed) is recovered from the server's own command line first.
-    """
-    global _API_KEY
-    key = str(cache.get("api_key") or "")
-    if key:
-        auth, _ = server_auth_state(port)
-        if auth in ("keyed", "open"):
-            _API_KEY = key
-            return key
-    recovered = _recover_keyed_server(cache, port)
-    if recovered:
-        _API_KEY = recovered
-        return recovered
-    return key
-
 
 def phase_port(cache: Cache, args) -> str:
     global _API_KEY
@@ -1852,32 +2302,6 @@ def phase_port(cache: Cache, args) -> str:
                 log(f"port: {candidate} (a server with this model is already "
                     "running - reusing it)")
                 return "fixed"
-    # Same when setup.json was lost: the live server is keyed, so a tokenless
-    # health probe sees "foreign". Recover the token instead of starting a
-    # duplicate that cannot fit into VRAM.
-    foreign_ports: list[int] = []
-    for candidate in PORT_CANDIDATES:
-        if server_health(candidate, timeout=1)[0] != "foreign":
-            continue
-        key = _recover_keyed_server(cache, candidate)
-        if not key:
-            foreign_ports.append(candidate)
-            continue
-        if model_path and not server_model_matches(candidate, model_path):
-            log(f"port {candidate} runs a DIFFERENT model with the recovered "
-                "token - stop it before starting another server", "ERROR")
-            return "fail"
-        _API_KEY = key
-        cache.set("port", candidate)
-        log(f"port: {candidate} (a keyed llama-server is running - token "
-            "recovered from its command line)")
-        return "fixed"
-    if foreign_ports:
-        log(f"a server that requires an api key is already listening on "
-            f"{foreign_ports} but its token cannot be recovered; stop it "
-            "(taskkill /PID ... /F) or restore setup.json - a second server "
-            "must not be started", "ERROR")
-        return "fail"
 
     candidates = list(PORT_CANDIDATES)
     picked = next((p for p in candidates if port_state(p)[0]), None)
@@ -1889,7 +2313,12 @@ def phase_port(cache: Cache, args) -> str:
         print(f"    (--check: would take port {picked})")
         return "ok"
 
-    chosen = _ask_int(f"Port ({port_state(picked)[1]})", picked)
+    answer = ask("Port for llama-server", str(picked),
+                 hint="number - your own port, 1024..65535, not reserved by Hyper-V")
+    try:
+        chosen = int(answer)
+    except ValueError:
+        chosen = picked
     ok, why = port_state(chosen)
     if not ok:
         log(f"{why}; using {picked}", "WARN")
@@ -1913,10 +2342,10 @@ def phase_context(cache: Cache, args) -> str:
     # "free now" is wrong and reports a false "does not fit". The context is
     # already fixed in /props; reuse it.
     port = int(cache.get("port") or 0)
-    if (port and server_health(port)[0] == "ok"
-            and server_model_matches(port, model_path)):
+    if port and server_health(port)[0] == "ok" \
+            and server_model_matches(port, model_path):
         props = http_get_json(port, "/props") or {}
-        actual = _settings_n_ctx(props)
+        actual = (props.get("default_generation_settings", {}) or {}).get("n_ctx")
         if actual:
             cache.set("ctx", int(actual))
             if args.ctx and int(args.ctx) != int(actual):
@@ -1934,11 +2363,8 @@ def phase_context(cache: Cache, args) -> str:
     cache.set("vram_free_mib", free_mib)
 
     plan = plan_context(meta, weights_mib, free_mib, BUFFER_MIB)
-    if plan["estimable"]:
-        kv_note = (f"KV {plan['per_token_kib']:.1f} KiB/token"
-                   + ("" if plan["exact"] else " (estimate)"))
-    else:
-        kv_note = "KV not estimable (hybrid attention)"
+    kv_note = (f"KV {plan['per_token_lo_kib']:.0f}-{plan['per_token_hi_kib']:.0f} "
+               "KiB/token (range)") if plan["estimable"] else "KV not estimable"
     log(f"weights {weights_mib} MiB, free {free_mib} MiB, "
         f"buffers {BUFFER_MIB} MiB, {kv_note}")
     ctx_train = int(meta.get("ctx_train") or DEFAULT_CTX)
@@ -1948,6 +2374,21 @@ def phase_context(cache: Cache, args) -> str:
         cache.set("ctx", chosen)
         log(f"context: {chosen} (from --ctx)")
         return "ok"
+
+    # A warm machine already has the context in setup.json: reuse it silently
+    # when it still fits, and ask again only when it no longer does.
+    ctx_max = plan["ctx_max"]
+    ctx_safe = plan["ctx_safe"]
+    cached_ctx = int(cache.get("ctx") or 0)
+    if cached_ctx >= MIN_CTX:
+        still_fits = (not plan["estimable"]
+                      or (ctx_max >= cached_ctx))
+        if still_fits:
+            cache.set("ctx", cached_ctx)
+            log(f"context: {cached_ctx} (from setup.json, fits)")
+            return "ok"
+        warn(f"context {cached_ctx} from setup.json no longer fits "
+             f"(maximum {ctx_max // 1024}k at {free_mib} MiB free) - asking again")
 
     if not fits_weights(meta, weights_mib, free_mib):
         short = int(weights_mib + BUFFER_MIB + plan["overhead_mib"] - free_mib)
@@ -1961,41 +2402,48 @@ def phase_context(cache: Cache, args) -> str:
         return "fail"
 
     ctx_max = plan["ctx_max"]
+    ctx_safe = plan["ctx_safe"]
+    span = (f"{ctx_safe // 1024}k-{ctx_max // 1024}k"
+            if ctx_safe and ctx_safe < ctx_max else f"{ctx_max // 1024}k")
     if not plan["estimable"]:
         default = min(ctx_train, 32768)
-        warn(f"KV for {meta.get('arch') or '?'} is not estimable (hybrid "
-             f"attention): whether it fits is only proven by a real start; "
+        warn(f"KV for {meta.get('arch') or '?'} cannot be derived from the "
+             f"metadata: whether it fits is only proven by a real start; "
              f"suggesting {default}")
     elif ctx_max >= ctx_train:
         default = ctx_train
-        log(f"context: {ctx_train} fits entirely")
+        log(f"context: {ctx_train} fits entirely (limited by the model)")
     else:
-        default = max(ctx_max, MIN_CTX)
-        if plan["exact"]:
-            need_mib = (weights_mib + BUFFER_MIB
-                        + plan["per_token_kib"] * ctx_train / 1024
-                        + plan["overhead_mib"])
-            warn(f"{ctx_train // 1024}k does not fit: ~{need_mib:.0f} MiB needed, "
-                 f"{free_mib} MiB free. Maximum {ctx_max // 1024}k")
-        else:
-            warn(f"the KV estimate for {(meta.get('arch') or '?')} is rough "
-                 f"({plan['per_token_kib']:.0f} KiB/token); the real maximum may "
-                 f"be above {ctx_max}. Start with {ctx_max} and raise it if the "
-                 "server starts")
+        # Midpoint of the range: the safe end under-uses the card, the optimistic
+        # end may OOM, and the real value usually sits between them.
+        midpoint = ((ctx_safe + ctx_max) // 2 // 1024) * 1024 if ctx_safe else ctx_max
+        default = min(max(midpoint, MIN_CTX), ctx_max)
+        warn(f"context range {span} (limited by {plan['limited_by']}): "
+             f"{ctx_train // 1024}k does not fit")
+        for note in plan["assumptions"]:
+            warn(f"estimate assumes: {note}")
 
     if args.check:
         cache.set("ctx", default)
         print(f"    (--check: would take context {default})")
         return "ok"
 
-    chosen = _ask_int("Context", default)
+    presets = ctx_presets(ctx_max) if plan["estimable"] else [default]
+    listing = "  ".join(f"[{i}] {p}" for i, p in enumerate(presets, 1))
+    answer = ask("Context length in tokens", str(default),
+                 hint=f"presets  {listing}\n"
+                      "number 1-N - a preset above\n"
+                      "tokens - your own value, rounded down to 1024 "
+                      "(for example 4096, 16384, 20k)",
+                 default_note=f"the middle of the fitting range "
+                               f"({span}, limited by {plan['limited_by']})")
+    if answer.strip().isdigit() and 1 <= int(answer) <= len(presets):
+        chosen = presets[int(answer) - 1]
+    else:
+        chosen = parse_ctx(answer, default)
     if plan["estimable"] and chosen > ctx_max:
-        if plan["exact"]:
-            warn(f"{chosen} does not fit in VRAM - reducing to {ctx_max}")
-            chosen = ctx_max
-        else:
-            warn(f"{chosen} is above the estimated maximum {ctx_max} - keeping it, "
-                 "but lower the context on OOM")
+        warn(f"{chosen} is above the estimated maximum {ctx_max} - keeping it, "
+             "but lower the context on OOM")
     if chosen < MIN_CTX:
         log(f"context {chosen} is below the minimum {MIN_CTX}", "ERROR")
         return "fail"
@@ -2028,12 +2476,11 @@ def _http_json(port: int, path: str, *, method: str = "GET",
 
     The single place that talks to llama-server: health, props and both probes
     go through it. Every call carries the server token unless auth=False; that
-    is used only to prove an unauthenticated caller gets rejected (isolation).
+    is used only to prove an unauthenticated caller is rejected (isolation).
     """
+    import http.client
     body = json.dumps(payload) if payload is not None else None
-    headers: dict[str, str] = {}
-    if body:
-        headers["Content-Type"] = "application/json"
+    headers = {"Content-Type": "application/json"} if body else {}
     if auth and _API_KEY:
         headers["Authorization"] = f"Bearer {_API_KEY}"
     try:
@@ -2061,12 +2508,6 @@ def http_get_json(port: int, path: str, timeout: float = 2.0) -> dict | None:
     if status != 200:
         return {"_status": status}
     return payload
-
-
-def _settings_n_ctx(props: dict) -> int | None:
-    """n_ctx from /props default_generation_settings (None = not reported)."""
-    settings = props.get("default_generation_settings", {}) or {}
-    return settings.get("n_ctx")
 
 
 def server_health(port: int, timeout: float = 2.0) -> tuple[str, dict | None]:
@@ -2103,7 +2544,7 @@ def server_auth_state(port: int) -> tuple[str, str]:
 
     A request without the token must fail: on Docker Desktop the container
     reaches the host loopback through host.docker.internal, so a keyless server
-    lets an agent call the LLM directly and bypass its turn budget.
+    lets an agent call the LLM directly and bypass the turn budget.
     """
     status, _, error = _http_json(port, "/v1/models", timeout=3, auth=False)
     if status == 0:
@@ -2144,13 +2585,12 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     elif "--reasoning" in flags:
         cmd += ["--reasoning", "off"]
     if cache.get("device") is not None:
-        cmd += ["--device", str(cache.get("device"))]
+        if {"--device", "-dev"} & flags:
+            cmd += ["--device", str(cache.get("device"))]
+        else:
+            warn("this llama.cpp build has no --device flag - the device override "
+                 "is ignored")
     return cmd
-
-
-def mask_server_cmd(text: str, key: str) -> str:
-    """Strip the api key from a stored/printed command line."""
-    return text.replace(key, "***") if key and text and key in text else text
 
 
 def mask_cmd(cmd: list[str]) -> str:
@@ -2165,6 +2605,11 @@ def mask_cmd(cmd: list[str]) -> str:
             masked.append(part)
             hide = part == "--api-key"
     return " ".join(masked)
+
+
+def mask_server_cmd(text: str, key: str) -> str:
+    """Strip the api key from a stored or printed command line."""
+    return text.replace(key, "***") if key and text and key in text else text
 
 
 def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
@@ -2197,6 +2642,7 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
             log(f"server is ready (pid {proc.pid})")
             return True
         if proc.poll() is not None:
+            cache.drop("server_pid", "server_started_at", "server_cmd")
             log(f"process exited with code {proc.returncode}", "ERROR")
             _explain_server_crash()
             return False
@@ -2205,6 +2651,14 @@ def launch_server(cache: Cache, cmd: list[str], port: int) -> bool:
                          f"{int(time.monotonic() - (deadline - 180))}s")
         sys.stdout.flush()
     sys.stdout.write("\n")
+    # Never leave a half-started server behind: it would keep the port and VRAM.
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    cache.drop("server_pid", "server_started_at", "server_cmd")
     log("the server did not answer within 180s", "ERROR")
     _explain_server_crash()
     return False
@@ -2231,97 +2685,6 @@ def _explain_server_crash() -> None:
             "ERROR")
 
 
-def _chat_message(body: dict | None) -> dict:
-    """The first choice's message from a chat-completions response."""
-    choice = ((body or {}).get("choices") or [{}])[0]
-    return choice.get("message") or {}
-
-
-def _probe_chat_once(port: int) -> tuple[bool, str, dict]:
-    payload = {
-        "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
-        "max_tokens": 16, "stream": False, "cache_prompt": True,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
-                                     payload=payload, timeout=90)
-    stats = {"reasoning": 0, "text": ""}
-    if status == 0:
-        return False, error, stats
-    if status != 200:
-        return False, f"HTTP {status}", stats
-    message = _chat_message(body)
-    stats["text"] = (message.get("content") or "").strip()
-    stats["reasoning"] = len(message.get("reasoning_content") or "")
-    return bool(stats["text"]), stats["text"][:80] or "(empty)", stats
-
-
-def probe_chat(port: int, attempts: int = 3) -> tuple[bool, str, dict]:
-    """The model is stochastic: retry a silent answer before failing the phase."""
-    detail, stats = "", {"reasoning": 0, "text": ""}
-    for _ in range(max(1, attempts)):
-        ok, detail, stats = _probe_chat_once(port)
-        if ok:
-            return True, detail, stats
-    return False, detail, stats
-
-
-def _probe_tools_once(port: int) -> tuple[bool, str]:
-    payload = {
-        "messages": [{"role": "user", "content": "Call the ping tool with value=pong."}],
-        "tools": [{"type": "function", "function": {
-            "name": "ping",
-            "description": "Test tool. Call it with {'value': 'pong'}.",
-            "parameters": {"type": "object",
-                           "properties": {"value": {"type": "string"}},
-                           "required": ["value"]}}}],
-        "tool_choice": "auto", "max_tokens": 64, "stream": False,
-    }
-    status, body, error = _http_json(port, "/v1/chat/completions", method="POST",
-                                     payload=payload, timeout=90)
-    if status == 0:
-        return False, error
-    if status != 200:
-        return False, f"HTTP {status}"
-    message = _chat_message(body)
-    calls = message.get("tool_calls") or []
-    if calls:
-        return True, str(calls[0].get("function", {}).get("name"))
-    return False, (message.get("content") or "")[:80]
-
-
-def probe_tools(port: int, attempts: int = 3) -> tuple[bool, str]:
-    """Tool calling is stochastic: one silent answer is not a broken build."""
-    detail = ""
-    for _ in range(max(1, attempts)):
-        ok, detail = _probe_tools_once(port)
-        if ok:
-            return True, detail
-    return False, detail
-
-
-def _stop_our_server(cache: Cache, port: int) -> bool:
-    """Kill the llama-server we started earlier and wait for the port to free."""
-    pid = cache.get("server_pid")
-    if not (pid and is_our_llama(int(pid), port)):
-        log("the process on this port is foreign - not killing it. Stop it "
-            "manually or change the port", "ERROR")
-        return False
-    listening = pid_on_port(port)
-    if listening is not None and listening != int(pid):
-        log(f"port {port} is actually held by pid {listening}, not by the cached "
-            f"pid {pid} - not killing anything", "ERROR")
-        return False
-    kill_pid(int(pid))
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if port_state(port)[0]:
-            return True
-        time.sleep(0.5)
-    log("the port is still busy after the server was stopped", "ERROR")
-    return False
-
-
 def phase_server(cache: Cache, args) -> str:
     global _API_KEY
     port = int(cache.get("port") or 8090)
@@ -2334,29 +2697,27 @@ def phase_server(cache: Cache, args) -> str:
     if not key:
         key = _recover_keyed_server(cache, port)
         if key:
-            cache.set("api_key", key)
             log("api key: recovered from the running server")
     if not key:
         key = secrets.token_hex(16)
         cache.set("api_key", key)
         log("api key: generated and stored in setup.json")
     _API_KEY = key
+    cache.set("api_key", key)
     if "--api-key" not in set(cache.get("llama_flags") or []):
-        log("this llama.cpp build has no --api-key - isolation cannot be "
-            "enforced", "WARN")
+        log("this llama.cpp build has no --api-key - isolation cannot be enforced",
+            "WARN")
 
     state, _ = server_health(port)
+    if state == "loading":
+        log("the server is starting, waiting up to 120s")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and server_health(port)[0] == "loading":
+            time.sleep(5)
+        state = server_health(port)[0]
+
     if state == "ok":
-        if not (model_path and server_model_matches(port, model_path)):
-            log(f"port {port} serves a DIFFERENT model", "WARN")
-            if args.no_start or args.check:
-                return "fail"
-            if ask_choice("Restart it? (y=restart / n=another port)", "y",
-                          ("y", "n")) != "y":
-                return "fail"
-            if not _stop_our_server(cache, port):
-                return "fail"
-        else:
+        if model_path and server_model_matches(port, model_path):
             auth, why = server_auth_state(port)
             if auth == "keyed":
                 log(f"a server with the right model and api key is already "
@@ -2365,29 +2726,37 @@ def phase_server(cache: Cache, args) -> str:
                           mask_server_cmd(cache.get("server_cmd") or "", key))
                 cache.set("api_auth", auth)
                 return "ok"
-            if auth == "wrong-key":
-                log(f"port {port} runs a llama-server with a DIFFERENT api key "
-                    f"({why}) - restarting it with the stored key", "WARN")
-            else:
-                log(f"port {port} serves the right model but is not protected "
-                    f"({auth}: {why}) - restarting it with authentication", "WARN")
+            if auth != "open":
+                warn(f"the server authentication could not be verified "
+                     f"({auth}: {why}); reusing it as is")
+                cache.set("api_auth_unverified", auth)
+                return "ok"
+            log(f"port {port} serves the right model but is not protected "
+                f"({auth}: {why}) - restarting it with authentication", "WARN")
             if args.no_start or args.check:
                 return "fail"
             if not _stop_our_server(cache, port):
                 return "fail"
-        state = "refused"
-    elif state == "loading":
-        log("the server is starting, waiting up to 120s")
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and server_health(port)[0] == "loading":
-            time.sleep(5)
-        state = server_health(port)[0]
+        else:
+            log(f"port {port} serves a DIFFERENT model", "WARN")
+            if args.no_start or args.check:
+                return "fail"
+            answer = ask_choice(
+                "Restart the server on this port?", "y", ("y", "n"),
+                hint="y - stop our own server process and start it again with the new settings\n"
+                     "n - leave it and stop here (a foreign process is never killed)")
+            if answer != "y":
+                return "fail"
+            if not _stop_our_server(cache, port):
+                return "fail"
 
     if args.no_start:
-        log(f"server state: {state} (--no-start)", "WARN")
-        return "fail" if state != "ok" else "ok"
+        # Asked for on purpose: a server that is not running is not a failure.
+        log(f"server state: {state} (--no-start, nothing was started)", "WARN")
+        return "ok"
 
-    if state in ("foreign", "refused") and args.check:
+    if args.check:
+        # Diagnostics must never start a process: report and stop.
         log(f"the server is not ready (state: {state})", "WARN")
         return "fail"
 
@@ -2397,22 +2766,6 @@ def phase_server(cache: Cache, args) -> str:
         return "fail"
     if not launch_server(cache, cmd, port):
         return "fail"
-
-    ok, detail, chat_stats = probe_chat(port)
-    if not ok:
-        log(f"P1 chat failed: {detail}", "ERROR")
-        return "fail"
-    log(f"P1 chat: ok ({detail!r})")
-
-    tools_ok, tool_detail = probe_tools(port)
-    if not tools_ok:
-        warn(f"P2 tools: the model did not call a tool ({tool_detail}) - agents "
-             "will be text-only")
-        answer = ask_choice("Continue with a text-only model? (y/n)", "y", ("y", "n"))
-        if answer != "y":
-            return "fail"
-    else:
-        log(f"P2 tools: ok ({tool_detail})")
 
     auth, why = server_auth_state(port)
     cache.set("api_auth", auth)
@@ -2424,12 +2777,9 @@ def phase_server(cache: Cache, args) -> str:
     else:
         warn(f"could not verify the server authentication ({auth}: {why})")
 
-    if chat_stats["reasoning"]:
-        warn("P3: the model emits reasoning_content. It is logged as a separate "
-             "event and kept in the turn context, otherwise prefill starts from "
-             "scratch")
     props = http_get_json(port, "/props") or {}
-    actual_ctx = _settings_n_ctx(props) or props.get("n_ctx")
+    actual_ctx = (props.get("default_generation_settings", {}) or {}).get("n_ctx") \
+        or props.get("n_ctx")
     if actual_ctx:
         log(f"the server reports context {actual_ctx} (requested {ctx})")
     return "fixed"
@@ -2438,20 +2788,6 @@ def phase_server(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 # Phase: smoke
 # --------------------------------------------------------------------------- #
-
-def compose_env(target: Path) -> dict:
-    env = os.environ.copy()
-    env["CONTAINER_NAME"] = f"sbx-{target.name}"
-    env["CONTAINER_IMAGE"] = IMAGE
-    return env
-
-
-def world_env(target: Path, cache: Cache) -> dict:
-    """Environment for a world: container name/image plus the verified docker path."""
-    env = compose_env(target)
-    env["LLM_SANDBOX_DOCKER"] = docker_exe(cache)
-    return env
-
 
 CONTAINER_LLM_PROBE = (
     "exec 3<>/dev/tcp/host.docker.internal/{port} || exit 3\n"
@@ -2466,19 +2802,14 @@ def probe_container_llm(docker: str, container: str, port: int) -> tuple[str, st
 
     A bare TCP connect is not enough: Docker Desktop maps host.docker.internal
     onto the host loopback. A 2xx answer without the token means an agent can
-    bypass its budget; 401/403 (or a closed port) means isolation holds.
-
-    Fail closed: only an observed 2xx, an observed 401/403, or a refused TCP
-    connection may decide the verdict. Every other outcome - docker exec failed,
-    bash missing, the container is gone, or the request connected but produced
-    no HTTP status line - is "unknown" and is reported as a warning. Trusting
-    rc != 0 as "blocked" would repeat the exact bug this probe exists to catch.
+    bypass its budget; 401/403 (or a closed port) means isolation holds. Every
+    other outcome is "unknown", never a silent "blocked".
     """
     rc, out = run([docker, "exec", container, "bash", "-c",
                    CONTAINER_LLM_PROBE.format(port=int(port))], timeout=30)
     if rc == 3:                            # the script's own "connect failed"
         return "blocked", (out[:120] or "the container cannot reach the port")
-    if rc != 0:                            # docker exec itself failed / no bash
+    if rc != 0:                            # docker exec failed / no bash
         return "unknown", (out[:160] or f"rc={rc}")
     line = out.strip().splitlines()[-1] if out.strip() else ""
     padded = f" {line} "
@@ -2502,15 +2833,13 @@ def phase_smoke(cache: Cache, args) -> str:
         log(f"docker compose config: {out[:200]}", "ERROR")
         return "fail"
     log("L0: compose is valid")
-
-    if args.no_smoke:
-        log("smoke skipped (--no-smoke)", "WARN")
+    if getattr(args, "smoke", False) is not True:   # mock args must not enable it
+        log("a world is not started: pass --smoke for one real round with the "
+            "isolation check")
         return "ok"
-    if not args.deep:
-        log("L2 not started: it needs --deep (a full cycle with the real LLM)")
+    if args.check:
+        log("--smoke needs a real run - not started under --check", "WARN")
         return "ok"
-    if _check_stop(args, "--check: L2 not started"):
-        return "fail"
 
     target = REPO_ROOT / worldlib.WORLDS_DIR / "setup_smoke"
     if target.exists():
@@ -2519,68 +2848,56 @@ def phase_smoke(cache: Cache, args) -> str:
     try:
         worldlib.copy_manifest(REPO_ROOT, target)
     except (worldlib.ManifestError, OSError) as exc:
-        log(f"L2: cannot prepare the smoke world: {exc}", "ERROR")
+        log(f"L1: cannot prepare the smoke world: {exc}", "ERROR")
         return "fail"
-    cfg = json.loads((target / "cfg.json").read_text(encoding="utf-8"))
+    config_path = target / "cfg.json"
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        log(f"L1: cfg.json unreadable: {exc}", "ERROR")
+        return "fail"
     cfg.update({"rounds": 1})
     cfg["agents"] = [{"name": "Smoke"}]
-    cfg["budget"]["total_pool_s"] = 20.0
-    (target / "cfg.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
-                                     encoding="utf-8")
-    runner_python = world_python(cache)
-    if cache.get("venv_unusable"):
-        log("L2: the venv cannot run worlds - running on system python")
-    elif Path(runner_python).resolve() == venv_python_path().resolve():
-        # Docker may have been down when phase_python ran (it runs first), so
-        # the decisive probe happens here, with the daemon already up.
-        problem = _venv_docker_problem(Path(runner_python), cache)
-        if problem:
-            warn(f"{problem}; the L2 smoke runs on system python")
-            cache.set("venv_unusable", problem[:200])
-            runner_python = sys.executable
-    log(f"L2: docker={docker} (PATH gives {shutil.which('docker') or '-'})")
-    env = world_env(target, cache)
-    log(f"L2: one round in {target}")
-    # run.py creates fs/state itself, but already in a child process. If the
-    # directory was just copied and is still being scanned (or carries odd
-    # permissions), mkdir there fails with WinError 5. Prepare them here: setup
-    # owns the smoke world and run.py accepts ready directories.
-    for sub in ("fs", "state"):
-        try:
-            (target / sub).mkdir(exist_ok=True)
-        except OSError as exc:
-            log(f"L2: cannot create {target / sub}: {exc}", "ERROR")
-            return "fail"
-    rc, out = run([runner_python, str(REPO_ROOT / "run.py"), str(target)],
-                  timeout=300, cwd=REPO_ROOT, env=env)
-    log_lines = []
-    log_file = target / "state" / "log.jsonl"
+    cfg.setdefault("budget", {})["total_pool_s"] = 20.0
+    config_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
+                           encoding="utf-8")
+    env = os.environ.copy()
+    env["CONTAINER_NAME"] = f"sbx-{target.name}"
+    env["CONTAINER_IMAGE"] = IMAGE
+    env["LLM_SANDBOX_DOCKER"] = docker
+    log(f"L1: one round in {target}")
+    rc, out = run([sys.executable, str(REPO_ROOT / "run.py")],
+                  timeout=300, cwd=target, env=env)
+    events: set[str] = set()
+    log_file = target / worldlib.STATE_DIR / "logs" / "log.jsonl"
     if log_file.is_file():
-        log_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    events = {json.loads(line).get("event") for line in log_lines if line.strip()}
+        for line in log_file.read_text(encoding="utf-8",
+                                       errors="replace").splitlines():
+            try:
+                events.add(json.loads(line).get("event"))
+            except json.JSONDecodeError:
+                continue
     container = f"sbx-{target.name}"
-    reach, reach_detail = probe_container_llm(docker, container,
-                                              int(cache.get("port") or 0))
+    reach, detail = probe_container_llm(docker, container,
+                                        int(cache.get("port") or 0))
     run([docker, "compose", "-f", str(target / "docker-compose.yml"), "down",
-         "--remove-orphans"], timeout=120, env=world_env(target, cache))
+         "--remove-orphans"], timeout=120, env=env)
     if rc != 0:
-        log(f"L2: run.py returned {rc}\n{out[-1200:]}", "ERROR")
+        log(f"L1: run.py returned {rc}\n{out[-800:]}", "ERROR")
         return "fail"
     if not {"gen", "tool"} <= events:
-        log(f"L2: the log has no gen/tool, events: {sorted(events)}", "ERROR")
+        log(f"L1: the log has no gen/tool, events: {sorted(events)}", "ERROR")
         return "fail"
     if reach == "reachable":
         warn(f"ISOLATION: the container got a 2xx from the LLM on port "
-             f"{cache.get('port')} ({reach_detail}) - an agent can bypass the budget")
+             f"{cache.get('port')} ({detail}) - an agent can bypass the budget")
     elif reach == "blocked":
-        log(f"L2: isolation holds ({reach_detail or 'the container cannot use the LLM'})")
+        log(f"L1: isolation holds ({detail})")
     else:
-        warn(f"isolation not verified: {reach_detail}")
-    log("L2: gen and tool present")
-    cache.set("smoke_level", "L2")
+        warn(f"isolation not verified: {detail}")
+    log("L1: gen and tool present")
+    cache.set("smoke_level", "L1")
     cache.set("smoke_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
-    cache.set("smoke_fingerprint", "|".join(str(cache.get(k)) for k in (
-        "model_path", "model_size_mib", "port", "llama_exe_stamp")))
     return "fixed"
 
 
@@ -2589,13 +2906,26 @@ def phase_smoke(cache: Cache, args) -> str:
 # --------------------------------------------------------------------------- #
 
 def phase_report(cache: Cache, args) -> str:
-    rows = [(name, _PHASE_STATUS.get(name, "?")) for name in PHASE_ORDER
-            if name != "report"]
-    width = max(len(name) for name, _ in rows) + 2
-    print("\n  component".ljust(width + 12) + "status".ljust(10) + "value")
+    lines: list[str] = []
+
+    def emit(text: str = "") -> None:
+        print(text)
+        lines.append(text)
+
+    rows = [(name, RESULT_TEXT.get(_PHASE_STATUS.get(name, "?"), "?"))
+            for name in PHASE_ORDER if name != "report"]
+    free = gpu_free_mib()
+    total = gpu_total_mib()
+    port = int(cache.get("port") or 0)
+    server_up = bool(cache.get("server_pid")) and bool(port) \
+        and server_health(port)[0] == "ok"
+    width = max([len("component")] + [len(name) for name, _ in rows]) + 2
+    emit("\n  what the environment looks like")
+    emit("  " + "component".ljust(width) + "state".ljust(14) + "value")
+    server_pid = cache.get("server_pid")
     values = {
-        "python": (world_python(cache)
-                   + (" (venv unusable)" if cache.get("venv_unusable") else "")),
+        "python": ("system python (venv unusable)" if cache.get("venv_unusable")
+                   else "venv" if cache.get("venv") else (cache.get("python") or "")),
         "docker": f"{cache.get('compose_version') or '?'}, {cache.get('image') or '?'}",
         "llama": cache.get("llama_version") or cache.get("llama_exe") or "",
         "model": (f"{Path(cache.get('model_path')).name} "
@@ -2603,36 +2933,37 @@ def phase_report(cache: Cache, args) -> str:
                   if cache.get("model_path") else ""),
         "port": str(cache.get("port") or ""),
         "context": str(cache.get("ctx") or ""),
-        "server": (f"pid {cache.get('server_pid')}" if cache.get("server_pid") else ""),
-        "smoke": cache.get("smoke_level") or "L0",
+        "server": (f"pid {server_pid}" + ("" if server_up else " (not responding)")
+                   if server_pid else ""),
+        "smoke": "compose only" if _PHASE_STATUS.get("smoke") in ("ok", "fixed") else "",
     }
     for name, status in rows:
-        print(f"  {name.ljust(width)}{status.ljust(10)}{values.get(name, '')}")
-    print("\n  ok - works   fixed - repaired   todo - will ask on a normal run"
-          "\n  fail - broken   skip - not checked: a dependency is not ready")
+        emit(f"  {name.ljust(width)}{status.ljust(14)}{values.get(name, '')}")
 
-    free, total = gpu_usage_mib()       # one nvidia-smi call, measured now
-    port = int(cache.get("port") or 0)
-    server_up = (bool(cache.get("server_pid")) and bool(port)
-                 and server_health(port)[0] == "ok")
     if total:
         busy = total - free
-        print(f"\n  VRAM: {free} MiB free of {total} ({busy} MiB in use)")
+        emit(f"\n  VRAM  {free} MiB free of {total} ({busy} MiB in use)")
         if server_up:
-            print(f"  part of it is held by our llama-server (pid "
-                  f"{cache.get('server_pid')}); it frees on stop")
+            emit(f"  part of it is held by our llama-server (pid "
+                  f"{server_pid}); it frees on stop")
         elif busy > 512:
-            print(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
+            emit(f"  VRAM is busy ({busy} MiB - browser, launchers, games): "
                   "free it and the context grows")
     if server_up:
-        print(f"\n  server: http://127.0.0.1:{port} (pid {cache.get('server_pid')})")
-        print(f"  stop: taskkill /PID {cache.get('server_pid')} /T /F")
-    print("\n  next:")
-    print("    python deploy.py <name>     # snapshot the environment into "
-          "worlds/<name>")
-    print("    cd worlds/<name> && python run.py   # one run in that world")
+        emit(f"\n  server: http://127.0.0.1:{port} (pid {server_pid})")
+        emit(f"  stop: taskkill /PID {server_pid} /T /F")
+    emit("\n  next:")
+    emit("    python deploy.py [name]        # snapshot the environment into worlds/")
+    emit("    cd worlds/<name> && python run.py   # one run in that world")
     if _WARNINGS:
-        print(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
+        emit(f"\n  warnings: {len(_WARNINGS)} (details in logs/setup.log)")
+    try:
+        LOGS_DIR.mkdir(exist_ok=True)
+        (LOGS_DIR / "report.txt").write_text(
+            f"# setup report {time.strftime('%Y-%m-%d %H:%M:%S')}\n" + "\n".join(lines) + "\n",
+            encoding="utf-8")
+    except OSError as exc:
+        log(f"report not saved: {exc}", "WARN")
     return "ok"
 
 
@@ -2644,11 +2975,20 @@ PHASE_ORDER = ["python", "docker", "llama", "model", "port", "context", "server"
                "smoke", "report"]
 # A phase does not run when its dependency is not ready: otherwise one broken
 # component produces a cascade of "failures" and hides the real cause.
+RESULT_TEXT = {"ok": "works", "fixed": "configured", "todo": "will ask on a run",
+               "fail": "failed", "skip": "skipped"}
+
 BLOCKED_BY = {
+    "model": ("llama",),
+    "port": ("llama", "model"),
     "context": ("model",),
     "server": ("llama", "model", "port", "context"),
     "smoke": ("docker",),
 }
+# A dependency that is merely pending ("todo") blocks the phases that have
+# nothing to compute without it; model and port only wait for a real failure,
+# so --check on a clean machine still reports them instead of hiding them.
+TODO_BLOCKS = {"context", "server", "smoke"}
 PHASES = {
     "python": phase_python,
     "docker": phase_docker,
@@ -2673,9 +3013,10 @@ def parse_args():
     parser.add_argument("--llama", help="path to llama-server.exe or a folder")
     parser.add_argument("--llama-tag", help="llama.cpp build tag (for example b7075)")
     parser.add_argument("--no-start", action="store_true", help="do not start the server")
-    parser.add_argument("--no-smoke", action="store_true", help="skip smoke")
-    parser.add_argument("--deep", action="store_true",
-                        help="L2 smoke with the real LLM + model sha256")
+    parser.add_argument("--smoke", action="store_true",
+                        help="run one world round in the container (isolation check)")
+    parser.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                        help="colour output; auto = only on a terminal")
     return parser.parse_args()
 
 
@@ -2689,7 +3030,9 @@ def apply_overrides(cache: Cache, args) -> None:
             path = found[0] if found else None
         if path and path.is_file():
             cache.set("llama_exe", str(path))
-            cache.set("llama_subcmd", None)
+            # The unified binary needs the `serve` subcommand; llama-server.exe does not.
+            cache.set("llama_subcmd",
+                      "serve" if path.name.lower() == "llama.exe" else None)
             cache.drop("llama_exe_stamp", "llama_flags")
         else:
             log(f"--llama: no binary at {args.llama}", "WARN")
@@ -2706,9 +3049,15 @@ def apply_overrides(cache: Cache, args) -> None:
 
 
 def main() -> int:
-    global _API_KEY
+    global _API_KEY, _MODEL_REQUEST
     _init_console()
+    # A fresh CLI run starts clean even when main() is called twice in one process
+    # (tests, REPL): stale statuses and flags must not leak between runs.
+    _PHASE_STATUS.clear()
+    _WARNINGS.clear()
+    _MODEL_REQUEST = ""
     args = parse_args()
+    setup_colors(getattr(args, "color", "auto"))
     LOGS_DIR.mkdir(exist_ok=True)
     log(f"setup start: repo={REPO_ROOT} {' '.join(sys.argv[1:])}".strip())
     cache = Cache(SETUP_JSON, reset=args.reset)
@@ -2717,23 +3066,23 @@ def main() -> int:
 
     failures = 0
     todos = 0
-    for name in PHASE_ORDER:
+    for index, name in enumerate(PHASE_ORDER, 1):
+        banner(name, index)
+        blocking = ("fail", "skip", "todo") if name in TODO_BLOCKS else ("fail", "skip")
         blockers = [dep for dep in BLOCKED_BY.get(name, ())
-                    if _PHASE_STATUS.get(dep) in ("fail", "skip", "todo")]
+                    if _PHASE_STATUS.get(dep) in blocking]
         if blockers:
-            log(f"=== phase: {name} ===")
             warn(f"{name} skipped: {', '.join(blockers)} must run first")
             _PHASE_STATUS[name] = "skip"
-            log("[skip ] " + name)
+            log(f"{name}: skipped")
             continue
-        log(f"=== phase: {name} ===")
         try:
             status = PHASES[name](cache, args)
         except Exception as exc:                    # noqa: BLE001
             log(f"{name}: {type(exc).__name__}: {exc}", "ERROR")
             status = "fail"
         _PHASE_STATUS[name] = status
-        log(f"[{status:5s}] {name}")
+        log(f"{name}: {RESULT_TEXT.get(status, status)}")
         if status == "fail":
             failures += 1
         elif status == "todo":

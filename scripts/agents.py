@@ -1,34 +1,38 @@
-"""Agent implementations.
+"""Agent implementations: the LLM tool loop.
 
-Every agent is a real LLM agent: generate -> execute tool calls -> append the
-results -> repeat, until the model stops or the turn clock cuts it off.
-Scheduler tests use a tiny fake agent with the same protocol instead of shipping
-a stub implementation.
+The scheduler is tested with a fake agent implementing the Agent protocol, so no
+stub lives in production code: only LLMAgent remains. The prompt is assembled by
+`context`, the tools are executed by the `tools` registry; this module only
+drives the generate -> tool -> append cycle and enforces the turn clock.
 """
 from __future__ import annotations
 
 import json
+import time
 from typing import Protocol
 
 import context
-from core import TurnClock, TurnResult
+from core import AgentState, TurnClock, TurnResult
 from tools import TOOLS_SCHEMA, execute_tool
+from worlds import STATE_DIR
 
 
 class Agent(Protocol):
-    """Swap point: a real LLM agent implements exactly this."""
+    """Swap point for the scheduler: a real agent implements exactly this."""
     name: str
 
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult: ...
 
 
 class LLMAgent:
-    """One agent's tool loop; it only does I/O through the LLM client and tools."""
+    """Tool loop: generate -> execute tool calls -> append results -> repeat."""
 
-    def __init__(self, state, client, cfg, system_prompt, task, container,
-                 state_dir="state", agent_names=None, agent_states=None):
+    RETRIES = 2          # design promised one retry, then forfeit the turn
+
+    def __init__(self, state: AgentState, client, cfg, system_prompt, task,
+                 container, state_dir=STATE_DIR, agent_names=None,
+                 agent_states=None):
         self.name = state.name
-        self.kind = "llm"
         self._client = client
         self._cfg = cfg
         self._system = system_prompt
@@ -37,6 +41,28 @@ class LLMAgent:
         self._state_dir = state_dir
         self._agent_names = list(agent_names) if agent_names is not None else None
         self._agent_states = agent_states
+
+    def _chat(self, messages, clock, log, tools):
+        last: Exception | None = None
+        for attempt in range(self.RETRIES):
+            try:
+                llm_cfg = self._cfg["llm"]
+                return self._client.chat(
+                    messages, clock,
+                    max_tokens=int(llm_cfg.get("max_tokens", 400)),
+                    sampling={key: llm_cfg[key]
+                              for key in ("temperature", "top_p", "top_k")
+                              if key in llm_cfg},
+                    on_piece=lambda piece: log.piece(self.name, piece),
+                    tools=tools)
+            except Exception as exc:            # noqa: BLE001 - retried below
+                last = exc
+                if attempt + 1 >= self.RETRIES or clock.remaining() <= 0.05:
+                    raise
+                log.warn(f"{self.name}: LLM call failed ({type(exc).__name__}: "
+                         f"{exc}); retrying once")
+                time.sleep(min(2.0, clock.remaining()))
+        raise last if last else RuntimeError("LLM call failed")
 
     def _messages(self, clock: TurnClock, round_n: int) -> list[dict]:
         """System prompt (static base + context sections) and the turn message."""
@@ -48,25 +74,16 @@ class LLMAgent:
         return [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
 
-    def _sampling(self) -> dict:
-        llm_cfg = self._cfg["llm"]
-        return {key: llm_cfg[key]
-                for key in ("temperature", "top_p", "top_k") if key in llm_cfg}
-
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult:
         messages = self._messages(clock, round_n)
         actions = 0
         tokens = 0
+
         while True:
             if clock.remaining() <= 0.05:
                 return TurnResult(self.name, clock.budget_s, clock.elapsed(),
                                   "timeout", actions, note=f"{tokens} tok")
-            text, stats = self._client.chat(
-                messages, clock,
-                max_tokens=int(self._cfg["llm"].get("max_tokens", 400)),
-                sampling=self._sampling(),
-                on_piece=lambda piece: log.piece(self.name, piece),
-                tools=TOOLS_SCHEMA)
+            text, stats = self._chat(messages, clock, log, TOOLS_SCHEMA)
             tokens += stats["tokens"]
 
             if stats["aborted"]:
@@ -78,20 +95,18 @@ class LLMAgent:
                 messages.append({"role": "assistant", "content": text or "",
                                  "tool_calls": stats["tool_calls"]})
                 for call in stats["tool_calls"]:
+                    name = call["function"]["name"]
+                    arguments = self._parse_args(call["function"].get("arguments"))
                     try:
-                        arguments = json.loads(
-                            call["function"]["arguments"] or "{}")
-                    except json.JSONDecodeError:
-                        arguments = {}
-                    result = execute_tool(
-                        call["function"]["name"], arguments, clock,
-                        self._container, round_n, agent=self.name,
-                        state_dir=self._state_dir,
-                        known_agents=self._agent_names,
-                        agent_states=self._agent_states, cfg=self._cfg)
+                        result = execute_tool(
+                            name, arguments, clock, self._container, round_n,
+                            agent=self.name, state_dir=self._state_dir,
+                            known_agents=self._agent_names,
+                            agent_states=self._agent_states, cfg=self._cfg)
+                    except Exception as exc:  # noqa: BLE001 - a tool must not kill the turn
+                        result = {"error": f"{type(exc).__name__}: {exc}"}
                     actions += 1
-                    log.tool(self.name, call["function"]["name"], arguments,
-                             result)
+                    log.tool(self.name, name, arguments, result)
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": json.dumps(result,
                                                            ensure_ascii=False)})
@@ -102,3 +117,11 @@ class LLMAgent:
             log.generation(self.name, stats)
             return TurnResult(self.name, clock.budget_s, clock.elapsed(),
                               "done", actions, note=f"{tokens} tok")
+
+    @staticmethod
+    def _parse_args(raw) -> dict:
+        try:
+            arguments = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            return {}
+        return arguments if isinstance(arguments, dict) else {}

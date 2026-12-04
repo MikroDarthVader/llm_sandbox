@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import gov
 from core import TurnClock, TurnResult, WorldState
+from worlds import STATE_DIR
 
 
 @dataclass
@@ -56,7 +57,7 @@ def _work_phase(world: WorldState, agents: list, budgets: dict[str, float],
     for agent in order:
         budget = float(budgets.get(agent.name, 0.0))
         clock = TurnClock(budget)
-        log.turn_start(agent.name, getattr(agent, "kind", "?"), budget)
+        log.turn_start(agent.name, budget)
         try:
             result = agent.take_turn(clock, world.round, log)
         except Exception as exc:                    # an agent must not break the round
@@ -68,11 +69,12 @@ def _work_phase(world: WorldState, agents: list, budgets: dict[str, float],
 
 
 def run_round(world: WorldState, agents: list, cfg: dict, log,
-              state_dir="state") -> RoundReport:
+              state_dir=STATE_DIR) -> RoundReport:
     """Run the full apply -> work -> close cycle for the current world round."""
     pool = float((cfg.get("budget") or {})["total_pool_s"])
     count = len(agents)
     if count == 0:
+        log.round_start(world.round, pool, 0.0, [])
         return RoundReport(world.round, pool, 0.0, [])
 
     _log_phase(log, gov.apply_phase(world, state_dir, cfg))

@@ -1,8 +1,10 @@
 """World layout helpers shared by deploy.py, run.py and setup.py.
 
 A world is a directory with a runner, a config and a compose file, created by
-copying the files listed in the master `manifest.json`. These helpers keep the
-three entry points from re-implementing the same checks and copies.
+copying the files listed in the master `manifest.json`. Runtime artifacts live
+in one `world_state/` directory inside the world (and in the repository root
+when the root itself runs as a world). Keeping those rules here means the
+three entry points cannot drift apart.
 """
 from __future__ import annotations
 
@@ -12,7 +14,9 @@ import shutil
 from pathlib import Path
 
 WORLDS_DIR = "worlds"
-# The three files that make a directory a runnable world.
+STATE_DIR = "world_state"
+
+# The files that make a directory a runnable world.
 WORLD_FILES = ("scripts/runner.py", "cfg.json", "docker-compose.yml")
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -43,21 +47,10 @@ def looks_like_world(path) -> bool:
     """True when *path* is a directory holding the three world files."""
     path = Path(path)
     try:
-        return path.is_dir() and all((path / rel).is_file()
-                                     for rel in WORLD_FILES)
+        return path.is_dir() and all((path / relative).is_file()
+                                     for relative in WORLD_FILES)
     except OSError:
         return False
-
-
-def find_world(root, arg, cwd=None):
-    """Resolve an explicit world or the current directory; None when not a world."""
-    if arg is None:
-        candidate = Path(cwd if cwd is not None else Path.cwd())
-        return candidate.resolve() if looks_like_world(candidate) else None
-    for candidate in (Path(arg), Path(root) / arg, Path(root) / WORLDS_DIR / arg):
-        if looks_like_world(candidate):
-            return candidate.resolve()
-    return None
 
 
 def valid_name(name) -> bool:
@@ -69,7 +62,11 @@ def valid_name(name) -> bool:
 
 def next_world_name(base: Path) -> str:
     """world_NNN where N is the highest existing worlds/world_<digits> + 1."""
-    numbers = [int(match.group(1)) for path in Path(base).iterdir()
+    try:
+        entries = list(Path(base).iterdir())
+    except OSError:                     # the worlds/ directory does not exist yet
+        entries = []
+    numbers = [int(match.group(1)) for path in entries
                if path.is_dir()
                and (match := re.fullmatch(r"world_(\d+)", path.name))]
     return f"world_{max(numbers, default=0) + 1:03d}"
@@ -87,8 +84,7 @@ def copy_manifest(root, target, items: list[str] | None = None):
     """Copy every existing manifest entry into *target*.
 
     Returns ``(copied, total, skipped)``: missing entries are reported, not
-    fatal, because `setup.json` and `prompts/genesis.md` are legitimately absent
-    on some machines.
+    fatal, because `setup.json` is legitimately absent on a fresh machine.
     """
     root, target = Path(root), Path(target)
     items = list(items) if items is not None else load_manifest(root)
