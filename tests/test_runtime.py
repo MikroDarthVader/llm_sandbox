@@ -9,8 +9,6 @@ is stdlib.
 """
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import socket
@@ -20,7 +18,11 @@ import time
 from pathlib import Path
 from unittest import mock
 
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import (  # noqa: E402  (import path set above)
+    REPO, FakeAgent, FakeLog, chdir, check, finish, quiet, workdir,
+)
+
 sys.path.insert(0, str(REPO / "scripts"))
 
 import agents                    # noqa: E402
@@ -32,91 +34,6 @@ import round as round_mod        # noqa: E402
 import runner                    # noqa: E402
 import social                    # noqa: E402
 import tools                     # noqa: E402
-
-# Work inside the repository, not %TEMP%: a mkdtemp directory's DACL only lists
-# the user and the sandbox token can be denied there. May be left behind.
-WORK = REPO / f".test_tmp_runtime_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
-
-checks = []
-failures = []
-
-
-def check(name, condition, detail=""):
-    checks.append(name)
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
-
-
-_seq = 0
-
-
-def workdir() -> Path:
-    global _seq
-    _seq += 1
-    path = WORK / f"case{_seq}"
-    path.mkdir()
-    return path
-
-
-@contextlib.contextmanager
-def quiet():
-    with contextlib.redirect_stdout(io.StringIO()):
-        yield
-
-
-@contextlib.contextmanager
-def chdir(path):
-    old = os.getcwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(old)
-
-
-# --- fakes ---------------------------------------------------------------
-class RecordingLog:
-    """Collects scheduler logger calls instead of printing/writing JSONL."""
-
-    def __init__(self):
-        self.events = []
-
-    def round_start(self, n, pool, each, order):
-        self.events.append(("round_start", n, pool, each, list(order)))
-
-    def turn_start(self, name, behavior, budget):
-        self.events.append(("turn_start", name, behavior, budget))
-
-    def turn_end(self, result):
-        self.events.append(("turn_end", result))
-
-    def round_end(self, n, wall, pool, results):
-        self.events.append(("round_end", n, wall, pool, list(results)))
-
-
-class FakeAgent:
-    """Minimal scheduler client: records its clock and may sleep/fail."""
-
-    def __init__(self, name, behavior="fast", fail=None, sleep_s=0.0):
-        self.name = name
-        self.behavior = behavior
-        self._fail = fail
-        self._sleep = sleep_s
-        self.clocks = []
-        self.rounds = []
-
-    def take_turn(self, clock, round_n, log):
-        self.clocks.append(clock)
-        self.rounds.append(round_n)
-        if self._sleep:
-            time.sleep(self._sleep)
-        if self._fail is not None:
-            raise self._fail
-        return core.TurnResult(self.name, clock.budget_s, clock.elapsed(),
-                               "done", 1)
 
 
 class MinimalAgent:
@@ -231,8 +148,9 @@ cfg = {"seed": 42, "budget": {"total_pool_s": 45.0}}
 world = core.WorldState(round=1, agents=[core.AgentState(n) for n in NAMES])
 run_agents = [FakeAgent("Alice"), FakeAgent("Bob", sleep_s=0.02),
               FakeAgent("Carol")]
-log1 = RecordingLog()
-report = round_mod.run_round(world, run_agents, cfg, log1)
+log1 = FakeLog()
+report = round_mod.run_round(world, run_agents, cfg, log1,
+                             state_dir=str(workdir()))
 order = [r.agent for r in report.results]
 round_start = next(e for e in log1.events if e[0] == "round_start")
 
@@ -266,10 +184,11 @@ det_cfg = {"seed": 42, "budget": {"total_pool_s": 30.0}}
 
 
 def run_order(round_n):
-    order_log = RecordingLog()
+    order_log = FakeLog()
     det_world = core.WorldState(round=round_n)
     det_report = round_mod.run_round(
-        det_world, [FakeAgent(n) for n in NAMES], det_cfg, order_log)
+        det_world, [FakeAgent(n) for n in NAMES], det_cfg, order_log,
+        state_dir=str(workdir()))
     return [r.agent for r in det_report.results]
 
 
@@ -286,8 +205,9 @@ check("round: another round is deterministic too", order_c == order_d,
 fail_world = core.WorldState(round=2)
 fail_agents = [FakeAgent("A"), FakeAgent("B", fail=RuntimeError("boom")),
                FakeAgent("C")]
-fail_log = RecordingLog()
-fail_report = round_mod.run_round(fail_world, fail_agents, cfg, fail_log)
+fail_log = FakeLog()
+fail_report = round_mod.run_round(fail_world, fail_agents, cfg, fail_log,
+                                  state_dir=str(workdir()))
 failed = [r for r in fail_report.results if r.ended_by == "error"]
 check("round: raising agent -> one error result",
       len(failed) == 1 and failed[0].agent == "B", failed)
@@ -311,7 +231,8 @@ contract_cfg = {"seed": 3, "budget": {"total_pool_s": 10.0}}
 contract_world = core.WorldState(round=3)
 holders = [MinimalAgent(f"agent{i}") for i in range(4)]
 contract_report = round_mod.run_round(
-    contract_world, holders, contract_cfg, RecordingLog())
+    contract_world, holders, contract_cfg, FakeLog(),
+    state_dir=str(workdir()))
 check("scheduler: minimal fake agent works with run_round",
       len(contract_report.results) == 4
       and all(r.ended_by == "done" for r in contract_report.results),
@@ -773,7 +694,7 @@ with mock.patch.object(runner, "STATE", log_dir), quiet():
     logger.tool("Alice", "memory_add", {"text": "hi"},
                 {"ok": True, "usage_pct": 1})
     logger.round_end(1, 3.0, 10.0, [])
-    logger._f.close()
+    logger._file.close()
 
 check("runner: Logger writes state/log.jsonl",
       (log_dir / "log.jsonl").is_file())
@@ -806,7 +727,7 @@ first_count = len(records)
 with mock.patch.object(runner, "STATE", log_dir), quiet():
     logger2 = runner.Logger()
     logger2.round_start(2, 10.0, 5.0, ["Bob"])
-    logger2._f.close()
+    logger2._file.close()
 appended = (log_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()
 check("runner: Logger appends to log.jsonl",
       len(appended) == first_count + 1, (first_count, len(appended)))
@@ -825,23 +746,6 @@ class _FakeClient:
         return self.script.pop(0)
 
 
-class _RecordingLog:
-    def __init__(self):
-        self.events = []
-
-    def piece(self, name, piece):
-        pass
-
-    def generation(self, name, st):
-        self.events.append(("gen", st.get("reasoning_text", "")))
-
-    def reasoning(self, name, text):
-        self.events.append(("reasoning", text))
-
-    def tool(self, name, tool, args, res):
-        self.events.append(("tool", tool))
-
-
 def _stats(**over):
     base = {"tokens": 0, "reasoning": 0, "reasoning_text": "", "aborted": False,
             "ttft_s": 0.1, "tool_calls": [], "finish": "stop"}
@@ -856,7 +760,7 @@ tool_stats = _stats(tokens=3, reasoning=1, reasoning_text="need a file first",
                                      "arguments": '{"command": "ls"}'}}])
 final_stats = _stats(tokens=2)
 fake_client = _FakeClient([("", tool_stats), ("done", final_stats)])
-rec_log = _RecordingLog()
+rec_log = FakeLog()
 agent = agents.LLMAgent(
     core.AgentState("Zed"), fake_client, {"llm": {"max_tokens": 10}},
     "system", "task", "container", state_dir=str(workdir()))
@@ -867,11 +771,13 @@ check("agent: tool loop runs the tool and finishes",
       agent_result.ended_by == "done" and agent_result.actions == 1,
       (agent_result.ended_by, agent_result.actions))
 check("agent: reasoning from a tool-call iteration is logged",
-      ("reasoning", "need a file first") in rec_log.events, rec_log.events)
-check("agent: tool call logged", ("tool", "run_bash") in rec_log.events,
+      ("reasoning", "Zed", "need a file first") in rec_log.events,
       rec_log.events)
+check("agent: tool call logged",
+      any(event[0] == "tool" and event[2] == "run_bash"
+          for event in rec_log.events), rec_log.events)
 check("agent: final generation logged after the tool loop",
-      rec_log.events[-1][0] == "gen", rec_log.events)
+      rec_log.events[-1][0] == "generation", rec_log.events)
 
 
 # --- 9. Chat tools: schema, dispatch and the notification snapshot -------
@@ -912,7 +818,7 @@ notified = agents.LLMAgent(core.AgentState("Bob"), capture, {"llm": {}},
                            "SYSTEM", "TASK", "container",
                            state_dir=str(chat_state),
                            agent_names=["Alice", "Bob"])
-notified.take_turn(core.TurnClock(10.0), 1, _RecordingLog())
+notified.take_turn(core.TurnClock(10.0), 1, FakeLog())
 system_text = capture.messages[0]["content"]
 check("agent: unread chats are in the system message",
       "Unread chats:" in system_text and "DM from Alice" in system_text,
@@ -967,7 +873,7 @@ check("gov: open proposal listed with counts",
 
 # Round budgets come from the previous round's votes (round 2 <- round 1).
 run_world = core.WorldState(round=2, agents=gov_states)
-run_log = RecordingLog()
+run_log = FakeLog()
 run_agents = [FakeAgent("Alice"), FakeAgent("Bob"), FakeAgent("Carol")]
 run_report = round_mod.run_round(run_world, run_agents, gov_cfg, run_log,
                                  state_dir=str(gov_state))
@@ -1003,7 +909,7 @@ gov_agent = agents.LLMAgent(core.AgentState("Alice"), capture2, window_cfg,
                             "SYSTEM", "TASK", "container",
                             state_dir=str(gov_state2), agent_names=roster,
                             agent_states=states2)
-gov_agent.take_turn(core.TurnClock(42.0), 3, _RecordingLog())
+gov_agent.take_turn(core.TurnClock(42.0), 3, FakeLog())
 system_text = capture2.messages[0]["content"]
 user_text = capture2.messages[1]["content"]
 check("gov: events of the round reach the system message",
@@ -1045,8 +951,4 @@ check("state: read_state summarizes the round",
 
 
 # --- summary -------------------------------------------------------------
-print()
-if failures:
-    print(f"FAILED: {len(failures)}/{len(checks)} -> {failures}")
-    sys.exit(1)
-print(f"all runtime checks passed ({len(checks)} checks)")
+finish("runtime checks")

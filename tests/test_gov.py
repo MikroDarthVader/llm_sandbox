@@ -10,42 +10,16 @@ never touched.
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, finish, workdir  # noqa: E402  (import path set above)
+
 sys.path.insert(0, str(REPO / "scripts"))
 
 import core                      # noqa: E402
 import gov                       # noqa: E402
-
-# Work inside the repository, not %TEMP%: a mkdtemp directory's DACL only lists
-# the user and the sandbox token can be denied there. May be left behind.
-WORK = REPO / f".test_tmp_gov_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
-
-checks: list[str] = []
-failures: list[str] = []
-
-
-def check(name, condition, detail=""):
-    checks.append(name)
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
-
-
-_seq = 0
-
-
-def workdir() -> Path:
-    global _seq
-    _seq += 1
-    path = WORK / f"case{_seq}"
-    path.mkdir()
-    return path
 
 
 def load_json(state_dir) -> dict:
@@ -932,8 +906,4 @@ check("persistence: the fresh state is writable again",
 # --------------------------------------------------------------------------- #
 # Summary
 # --------------------------------------------------------------------------- #
-print()
-if failures:
-    print(f"FAILED: {len(failures)}/{len(checks)} -> {failures}")
-    sys.exit(1)
-print(f"all gov checks passed ({len(checks)} checks)")
+finish("gov checks")

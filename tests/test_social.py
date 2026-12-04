@@ -10,45 +10,15 @@ requires.
 
     python tests/test_social.py
 """
-import os
-import shutil
 import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, finish, workdir  # noqa: E402  (import path set above)
+
+sys.path.insert(0, str(REPO / "scripts"))
 import social  # noqa: E402  (after sys.path insertion on purpose)
-
-# A work directory inside the repository, not in %TEMP%: mkdtemp creates a
-# directory whose DACL only lists the user, and the sandbox token is denied,
-# which makes sqlite fail with "unable to open database file".
-WORK = ROOT / f".test_tmp_social_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
-
-_seq = 0
-
-
-def case() -> Path:
-    """A fresh, empty state directory for one test case."""
-    global _seq
-    _seq += 1
-    path = WORK / f"case{_seq}"
-    path.mkdir()
-    return path
-
-
-checks = 0
-failures = []
-
-
-def check(name, condition, detail=""):
-    global checks
-    checks += 1
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
 
 
 # --- small result readers (never raise, so a broken result just fails) ------
@@ -80,18 +50,12 @@ def chat(result, chat_id):
     return None
 
 
-def case_dir(parent, name):
-    path = parent / name
-    path.mkdir()
-    return path
-
-
 # ===========================================================================
 # 1. create_chat
 # ===========================================================================
 print("\n-- create_chat --")
 
-d = case()
+d = workdir()
 r = social.create_chat(d, "Alice", ["Bob"], title="parser work")
 check("create: first chat id is c1", r == {"chat_id": "c1"}, r)
 r = social.create_chat(d, "Alice", ["Carol"], title="plan")
@@ -118,7 +82,7 @@ check("create: known_agents list accepts valid participants",
 
 # The agent is always a participant; passing itself explicitly is silently
 # skipped, not inserted twice.
-d = case()
+d = workdir()
 r = social.create_chat(d, "Alice", ["Bob"])
 check("create: agent is added automatically", r == {"chat_id": "c1"}, r)
 view = chat(social.list_chats(d, "Alice"), "c1") or {}
@@ -132,7 +96,7 @@ check("create: explicit agent is not duplicated",
       and sorted(view.get("participants", [])) == ["Alice", "Bob"], view)
 
 # Duplicate set: warning + existing id, no chat created, no id consumed.
-d = case()
+d = workdir()
 base = social.create_chat(d, "Alice", ["Bob"], title="same")
 check("create: baseline chat is c1", base == {"chat_id": "c1"}, base)
 warn = social.create_chat(d, "Alice", ["Bob"])
@@ -155,7 +119,7 @@ check("create: forced duplicate is a separate visible chat",
       len(social.list_chats(d, "Alice")["chats"]) == 3)
 
 # Titles are stored verbatim and an empty title is legal.
-d = case()
+d = workdir()
 social.create_chat(d, "Alice", ["Bob"], title="parser work")
 social.create_chat(d, "Alice", ["Carol"], title="")
 titled = chat(social.list_chats(d, "Alice"), "c1") or {}
@@ -169,7 +133,7 @@ check("create: empty title is allowed", untitled.get("title") == "", untitled)
 # ===========================================================================
 print("\n-- list_chats --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="work")["chat_id"]
 c2 = social.create_chat(d, "Alice", ["Carol"], title="plan")["chat_id"]
 listed = social.list_chats(d, "Alice")
@@ -210,7 +174,7 @@ check("list: last_ts is the newest message ts",
       c1_view.get("last_ts") == max(m["ts"] for m in all_msgs), c1_view)
 
 # Sorting is by last_ts, newest chat first.
-d = case()
+d = workdir()
 first = social.create_chat(d, "Alice", ["Bob"], title="first")["chat_id"]
 social.send_message(d, "Bob", first, "first message")
 time.sleep(0.05)
@@ -229,7 +193,7 @@ check("list: descending last_ts values",
 # ===========================================================================
 print("\n-- read_chat --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="chat")["chat_id"]
 m1 = social.send_message(d, "Bob", c1, "one")["msg_id"]
 m2 = social.send_message(d, "Bob", c1, "two")["msg_id"]
@@ -259,7 +223,7 @@ check("read: explicit after_msg_id filters older messages",
       msg_ids(explicit) == [m2, m3], explicit)
 
 # Limit handling: clamped to [1, 200]; non-integers are rejected.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 ids = [social.send_message(d, "Bob", c1, f"m{i}")["msg_id"] for i in range(5)]
 zero = social.read_chat(d, "Alice", c1, after_msg_id=0, limit=0)
@@ -274,14 +238,14 @@ check("read: nonexistent chat -> unknown chat",
       social.read_chat(d, "Alice", "c999") == {"error": "unknown chat"})
 
 # A chat created by other agents is invisible, too.
-d = case()
+d = workdir()
 foreign = social.create_chat(d, "Bob", ["Carol"])["chat_id"]
 social.send_message(d, "Carol", foreign, "secret")
 check("read: never-member foreign chat -> unknown chat",
       social.read_chat(d, "Alice", foreign) == {"error": "unknown chat"})
 
 # Leaving hides the chat from the leaver.
-d = case()
+d = workdir()
 left = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 social.send_message(d, "Bob", left, "x")
 social.leave_chat(d, "Alice", left)
@@ -289,7 +253,7 @@ check("read: chat left by the agent -> unknown chat",
       social.read_chat(d, "Alice", left) == {"error": "unknown chat"})
 
 # A range over 12000 chars must fail fast and mark nothing read.
-d = case()
+d = workdir()
 big = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 m_first = social.send_message(d, "Bob", big, "a" * 7000)["msg_id"]
 m_second = social.send_message(d, "Bob", big, "b" * 7000)["msg_id"]
@@ -311,7 +275,7 @@ check("read: narrow read then returns the second message",
 # ===========================================================================
 print("\n-- send_message --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 c2 = social.create_chat(d, "Alice", ["Carol"])["chat_id"]
 i1 = social.send_message(d, "Bob", c1, "x1")["msg_id"]
@@ -328,7 +292,7 @@ check("send: nonexistent chat -> unknown chat",
 
 # Reply pointer: valid in the same chat, echoed by read_chat; invalid and
 # cross-chat targets are rejected.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 c2 = social.create_chat(d, "Alice", ["Carol"])["chat_id"]
 question = social.send_message(d, "Bob", c1, "question")["msg_id"]
@@ -349,7 +313,7 @@ check("send: reply_to from another chat -> error",
       == {"error": f"unknown reply_to: {other_chat_msg}"})
 
 # Content validation.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 check("send: empty content -> empty error",
       social.send_message(d, "Alice", c1, "") == {"error": "empty content"})
@@ -363,7 +327,7 @@ check("send: exactly 8000 chars is accepted",
 
 # Sending does not advance the sender's read pointer: the other agent's
 # earlier unread messages are not swallowed.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 from_bob = social.send_message(d, "Bob", c1, "unread from Bob")["msg_id"]
 mine = social.send_message(d, "Alice", c1, "mine")["msg_id"]
@@ -379,7 +343,7 @@ check("send: the other agent's unread is still readable after own send",
 # ===========================================================================
 print("\n-- search_messages --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="own one")["chat_id"]
 m_hello = social.send_message(d, "Bob", c1, "Hello World")["msg_id"]
 m_pct = social.send_message(d, "Bob", c1, "100% done")["msg_id"]
@@ -466,7 +430,7 @@ check("search: non-integer limit -> error",
       _err(social.search_messages(d, "Alice", "hello", limit="many")))
 
 # Limit defaults and clamping need more matches than the cap.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 for i in range(205):
     social.send_message(d, "Bob", c1, f"needle {i:03d}")
@@ -494,7 +458,7 @@ check("read: limit=1000 is clamped to 200 messages",
 # ===========================================================================
 print("\n-- leave_chat --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="to leave")["chat_id"]
 m1 = social.send_message(d, "Bob", c1, "before leave")["msg_id"]
 left = social.leave_chat(d, "Alice", c1)
@@ -538,7 +502,7 @@ check("leave: the left chat does not warn for the same participant set",
 print("\n-- notifications --")
 
 # DM: always preview the latest unread message.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="dm work")["chat_id"]
 m_old = social.send_message(d, "Bob", c1, "old message")["msg_id"]
 m_new = social.send_message(d, "Bob", c1, "Hi Alice\nthere")["msg_id"]
@@ -576,7 +540,7 @@ check("notify: unread_counts is empty once everything is read",
       social.unread_counts(d, "Alice") == {})
 
 # Group chat: only an @mention produces a preview.
-d = case()
+d = workdir()
 g = social.create_chat(d, "Alice", ["Bob", "Carol"], title="grp")["chat_id"]
 social.send_message(d, "Bob", g, "@Alice please review")
 social.send_message(d, "Carol", g, "hello all")
@@ -595,7 +559,7 @@ check("notify: render_notifications group @mention format",
 
 # Group chat without a mention: count only, no preview line; empty title
 # falls back to the chat id.
-d = case()
+d = workdir()
 g = social.create_chat(d, "Alice", ["Bob", "Carol"], title="")["chat_id"]
 social.send_message(d, "Bob", g, "hello all")
 social.send_message(d, "Carol", g, "just chatting")
@@ -609,7 +573,7 @@ check("notify: group without mention has no preview in unread_info",
       social.unread_info(d, "Alice"))
 
 # Standalone-token matching: @Alice yes, @Alice2 no, @alice no (case-sensitive).
-d = case()
+d = workdir()
 g = social.create_chat(d, "Alice", ["Bob", "Carol"], title="tokens")["chat_id"]
 social.send_message(d, "Bob", g, "@Alice2 not me")
 item = social.unread_info(d, "Alice")[0]
@@ -626,7 +590,7 @@ check("notify: trailing comma still counts as a standalone mention",
       item)
 
 # Mention preview is used even when a later unread message has no mention.
-d = case()
+d = workdir()
 g = social.create_chat(d, "Alice", ["Bob", "Carol"], title="late")["chat_id"]
 social.send_message(d, "Bob", g, "@Alice earlier mention")
 social.send_message(d, "Carol", g, "later plain message")
@@ -636,7 +600,7 @@ check("notify: group preview prefers an unread mentioning message",
       item)
 
 # unread_info is sorted by ts descending and skips fully-read chats.
-d = case()
+d = workdir()
 one = social.create_chat(d, "Alice", ["Bob"], title="one")["chat_id"]
 social.send_message(d, "Bob", one, "first")
 time.sleep(0.05)
@@ -659,7 +623,7 @@ check("notify: unread_counts reports only unread chats",
 # ===========================================================================
 print("\n-- apply --")
 
-d = case()
+d = workdir()
 r = social.apply(d, "Alice", "create_chat", {"participants": ["Bob"], "title": "t"})
 check("apply: create_chat dispatch", r == {"chat_id": "c1"}, r)
 r = social.apply(d, "Alice", "list_chats", {})
@@ -683,7 +647,7 @@ check("apply: unknown op with empty args",
       social.apply(d, "Alice", "memory_add", None))
 
 # known_agents and force are forwarded through apply.
-d = case()
+d = workdir()
 r = social.apply(d, "Alice", "create_chat", {"participants": ["Ghost"]},
                  known_agents=["Alice", "Bob"])
 check("apply: known_agents is forwarded", r == {"error": "unknown agent: Ghost"}, r)
@@ -700,7 +664,7 @@ check("apply: force is forwarded", forced == {"chat_id": "c2"}, forced)
 # ===========================================================================
 print("\n-- persistence and ids --")
 
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"], title="persist")["chat_id"]
 m1 = social.send_message(d, "Bob", c1, "persist me")["msg_id"]
 # Every API call reopens the database, so a new call sequence must see the
@@ -723,7 +687,7 @@ check("persistence: a fresh read after marking read returns nothing",
       msg_ids(social.read_chat(d, "Alice", c1)) == [])
 
 # Chat ids are monotonic and never reused after leaving.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 c2 = social.create_chat(d, "Alice", ["Carol"])["chat_id"]
 social.leave_chat(d, "Alice", c1)
@@ -733,7 +697,7 @@ check("ids: chat ids stay monotonic and are never reused",
       [c1, c2, c3] == ["c1", "c2", "c3"], [c1, c2, c3])
 
 # Message ids keep counting after a chat is left; they are never reused.
-d = case()
+d = workdir()
 c1 = social.create_chat(d, "Alice", ["Bob"])["chat_id"]
 m1 = social.send_message(d, "Bob", c1, "one")["msg_id"]
 social.leave_chat(d, "Alice", c1)
@@ -749,7 +713,7 @@ check("ids: leaving does not delete the chat's messages",
 # ===========================================================================
 print("\n-- privacy --")
 
-d = case()
+d = workdir()
 foreign = social.create_chat(d, "Bob", ["Carol"], title="private")["chat_id"]
 secret = social.send_message(d, "Carol", foreign, "secret plan")["msg_id"]
 own = social.create_chat(d, "Alice", ["Bob"], title="alice-bob")["chat_id"]
@@ -797,7 +761,7 @@ check("privacy: the secret message still exists for its participant",
 # ===========================================================================
 print("\n-- storage --")
 
-parent = case()
+parent = workdir()
 nested = parent / "nested" / "state"
 check("storage: a missing state dir is created on demand",
       social.list_chats(nested, "Alice") == {"chats": []},
@@ -810,11 +774,4 @@ check("storage: state_dir accepts a str path",
 # ===========================================================================
 # Tally
 # ===========================================================================
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    shutil.rmtree(WORK, ignore_errors=True)
-    sys.exit(1)
-print(f"all social checks passed ({checks} checks)")
-shutil.rmtree(WORK, ignore_errors=True)
-sys.exit(0)
+finish("social checks")

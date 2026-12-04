@@ -12,19 +12,12 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, finish  # noqa: E402  (import path set above)
+
 COMPOSE_PATH = REPO / "docker-compose.yml"
 COMPOSE = COMPOSE_PATH.read_text(encoding="utf-8")
 LINES = COMPOSE.splitlines()
-
-failures = []
-
-
-def check(name, condition, detail=""):
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
 
 
 def block(name):
@@ -130,8 +123,4 @@ run_py = (REPO / "run.py").read_text(encoding="utf-8")
 check("deploy: run.py starts the hardened compose file",
       '"compose", "-f", "docker-compose.yml"' in run_py)
 
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    sys.exit(1)
-print("all compose checks passed")
+finish("compose checks")

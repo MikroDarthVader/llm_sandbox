@@ -12,6 +12,14 @@
 > `--reasoning-budget 0` применён. Отдельно исправлена изоляция LLM: привязка
 > `127.0.0.1` **не** мешает контейнеру звать модель через `host.docker.internal`;
 > теперь сервер запускается с `--api-key`, а смоук требует 401 (§4.5).
+
+> **Актуализация 2026-12-04 (консолидация).** Код разложен по слоям и общим
+> паттернам: `scripts/stateio.py` (единый хост-IO), `scripts/context.py`
+> (сборка system prompt из секций), `scripts/status.py` (read-only тулзы),
+> `scripts/worlds.py` (layout мира для `deploy.py`/`run.py`/`setup.py`),
+> реестр подсистем в `scripts/tools.py`. Соглашения и рецепты следующих
+> этапов — в [`docs/dev_guides/`](dev_guides/README.md) (архитектура,
+> кодстайл, тестирование); тесты используют общий `tests/testkit.py`.
 > Актуальное состояние — `docs/setup_WIP/session_2026-12-03.md`.
 
 ---
@@ -142,25 +150,35 @@ Proposal переживает смерть proposer'а: наследие вал�
 
 ```
 sandbox/                      мастер-среда, под git
-├── deploy.py                 только копирует: python deploy.py <name> -> worlds/<name>
-├── run.py                    только запускает: только cwd или явный мир
+├── deploy.py                 тонкий CLI: python deploy.py <name> -> worlds/<name>
+├── run.py                    тонкий CLI: запуск мира (cwd или имя)
 ├── manifest.json  cfg.json  docker-compose.yml
 ├── prompts/                  base_system.md, user_task.md
 ├── scripts/                  вся логика
-│   ├── core.py               TurnClock, TurnResult, AgentState, WorldState
-│   ├── agents.py             протокол Agent, LLMAgent (StubAgent удалён)
-│   ├── round.py              run_round: перестановка, таймеры, отчёт
-│   ├── runner.py             точка входа, логгер, цикл раундов
+│   ├── core.py               TurnClock, TurnResult, AgentState, WorldState (без I/O)
+│   ├── stateio.py            хост-IO: atomic JSON, tolerant read, error/int/preview
+│   ├── agents.py             протокол Agent, LLMAgent (tool loop)
+│   ├── round.py              run_round: фазы apply → work → close
+│   ├── runner.py             персистентность мира, Logger, цикл раундов, pause
 │   ├── llm.py                SSE-клиент llama-server (Bearer-токен)
-│   ├── tools.py              схемы тулзов + исполнение
-│   ├── memory.py             пул заметок на хосте
+│   ├── tools.py              реестр тулзов + run_bash (единственный контейнерный)
+│   ├── context.py            сборка system prompt из секций подсистем
+│   ├── memory.py             пул заметок агента (хост)
 │   ├── social.py             чаты: SQLite на хосте, 6 тулзов, уведомления
-│   └── gov.py                бюджетное голосование и proposals на хосте
+│   ├── gov.py                бюджетные голоса, proposals, фазы apply/close
+│   ├── status.py             read-only: list_agents / read_state / get_budget
+│   └── worlds.py             layout мира: manifest, копирование, имена, поиск
+├── docs/dev_guides/          архитектура, кодстайл, тестирование
 └── worlds/                   в gitignore
     └── <name>/               копия среды + состояние прогона
-        ├── state/            только хост: память агентов, логи, мир
+        ├── state/            только хост: память агентов, логи, мир, чаты, gov
         └── fs/               bind-mount в /root контейнера
 ```
+
+Направление зависимостей и протокол подсистемы описаны в
+[`docs/dev_guides/architecture.md`](dev_guides/architecture.md); кодстайл —
+[`docs/dev_guides/code_style.md`](dev_guides/code_style.md); тесты —
+[`docs/dev_guides/testing.md`](dev_guides/testing.md).
 
 **Отклонения от дизайна и их причины.**
 
@@ -615,6 +633,8 @@ LIFE; ответ админа — ADMIN.
 ---
 
 ## 11. Протокол работы
+
+**Правила кода, архитектуры и тестов — в [`docs/dev_guides/`](dev_guides/README.md).** Перед новым этапом: `architecture.md` §7 (рецепты), `code_style.md`, `testing.md`.
 
 Репозиторий публичный, ветка main, веток не плодим. Коммиты `[FEATURE] message` из словаря CORE / LLM / TOOLS / MEMORY / STATE / SOCIAL / GOV / DEPLOY / DOCS / SEC / PROMPT / ADMIN / LIFE. Эпохи — git-теги, не ветки.
 

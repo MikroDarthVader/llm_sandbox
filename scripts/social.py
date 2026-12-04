@@ -4,9 +4,9 @@ A chat is a set of participants plus an append-only message log. There is no
 broadcast and no public board: an agent sees a chat only while it participates.
 Leaving hides the chat from that agent; the chat itself is kept forever.
 
-The agent-visible contract lives in docs/design.md (VIII. Messenger); this
-module is the implementation. Units are characters, sized like memory.py:
-~4 chars per token, so 8000 chars is the 2000-token message limit.
+The agent-visible contract lives in docs/design.md (VIII. Messenger). Sizes are
+characters, sized like memory: ~4 chars per token, so 8000 chars is the
+2000-token message limit.
 """
 from __future__ import annotations
 
@@ -16,16 +16,73 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import stateio
+
 DB_NAME = "chats.db"
 
 MAX_MSG_CHARS = 8000        # ~2000 tokens
 READ_LIMIT_CHARS = 12000    # ~3000 tokens: read/search fail fast above this
-PREVIEW_CHARS = 80          # ~20 tokens for a notification preview
-DEFAULT_LIMIT = 20
-MAX_LIMIT = 200             # hard cap on one read/search result
 
 TOOL_NAMES = ("create_chat", "list_chats", "read_chat", "send_message",
               "search_messages", "leave_chat")
+
+TOOLS_SCHEMA = [
+    {"type": "function", "function": {
+        "name": "create_chat",
+        "description": "Start a chat with other agents. You are added "
+                       "automatically. A chat with exactly the same participants "
+                       "returns a warning and its id instead; force=true creates "
+                       "a duplicate anyway.",
+        "parameters": {"type": "object", "properties": {
+            "participants": {"type": "array", "items": {"type": "string"},
+                             "description": "agent names from list_agents, "
+                                            "without your own"},
+            "title": {"type": "string"},
+            "force": {"type": "boolean", "description": "allow a duplicate"}},
+            "required": ["participants", "title"]}}},
+    {"type": "function", "function": {
+        "name": "list_chats",
+        "description": "List your chats with unread counts and totals.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "read_chat",
+        "description": "Read new messages of a chat after a given message id. "
+                       "Reading marks them as read. A range over the read limit "
+                       "is an error: narrow it.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"},
+            "after_msg_id": {"type": "integer",
+                             "description": "start after this message id"},
+            "limit": {"type": "integer", "description": "default 20"}},
+            "required": ["chat_id"]}}},
+    {"type": "function", "function": {
+        "name": "send_message",
+        "description": "Send a message to a chat. Content is limited to 2000 "
+                       "tokens. reply_to points at an earlier message id.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"},
+            "content": {"type": "string"},
+            "reply_to": {"type": "integer"}},
+            "required": ["chat_id", "content"]}}},
+    {"type": "function", "function": {
+        "name": "search_messages",
+        "description": "Search message text across your chats. Returns previews. "
+                       "Narrow with chat_id / from_agent, not by reading "
+                       "everything.",
+        "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string", "description": "literal substring"},
+            "chat_id": {"type": "string"},
+            "from_agent": {"type": "string"},
+            "limit": {"type": "integer", "description": "default 20"}},
+            "required": ["pattern"]}}},
+    {"type": "function", "function": {
+        "name": "leave_chat",
+        "description": "Leave a chat: you stop seeing its messages, other "
+                       "participants keep it.",
+        "parameters": {"type": "object", "properties": {
+            "chat_id": {"type": "string"}},
+            "required": ["chat_id"]}}},
+]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -69,33 +126,17 @@ def _connect(state_dir):
         conn.close()
 
 
-def _error(message: str) -> dict:
-    return {"error": message}
-
-
-def _as_int(value, name: str):
-    try:
-        return int(value), ""
-    except (TypeError, ValueError):
-        return None, f"{name} must be an integer"
-
-
-def _preview(text: str, limit: int = PREVIEW_CHARS) -> str:
-    flat = " ".join(str(text).split())
-    return flat if len(flat) <= limit else flat[:limit - 1] + "…"
-
-
 def _mentions(text: str, name: str) -> bool:
     return re.search(rf"(?<![\w@])@{re.escape(name)}(?!\w)", text) is not None
 
 
 def _next_chat_id(conn) -> str:
-    nums = []
+    numbers = []
     for row in conn.execute("SELECT chat_id FROM chats"):
         chat_id = row["chat_id"]
         if chat_id.startswith("c") and chat_id[1:].isdigit():
-            nums.append(int(chat_id[1:]))
-    return f"c{max(nums, default=0) + 1}"
+            numbers.append(int(chat_id[1:]))
+    return f"c{max(numbers, default=0) + 1}"
 
 
 def _membership(conn, chat_id, agent):
@@ -131,22 +172,22 @@ def _unread_rows(conn, chat_id, agent, last_read):
 def create_chat(state_dir, agent, participants, title="", force=False,
                 round_n=0, known_agents=None):
     if not isinstance(participants, list):
-        return _error("participants must be a list of agent names")
+        return stateio.error("participants must be a list of agent names")
     names: list[str] = []
     for raw in participants:
         name = str(raw).strip()
         if not name:
-            return _error("empty agent name")
+            return stateio.error("empty agent name")
         if name == agent:
             continue                       # you are added automatically
         if name in names:
-            return _error(f"duplicate: {name}")
+            return stateio.error(f"duplicate: {name}")
         names.append(name)
     if known_agents is not None:
         known = set(known_agents)
-        for name in [agent] + names:
+        for name in [agent, *names]:
             if name not in known:
-                return _error(f"unknown agent: {name}")
+                return stateio.error(f"unknown agent: {name}")
 
     created = time.time()
     with _connect(state_dir) as conn:
@@ -189,32 +230,31 @@ def list_chats(state_dir, agent):
                 "total": total,
                 "last_ts": last if last is not None else row["created_ts"],
             })
-    chats.sort(key=lambda c: (-c["last_ts"], c["chat_id"]))
+    chats.sort(key=lambda chat: (-chat["last_ts"], chat["chat_id"]))
     return {"chats": chats}
 
 
-def read_chat(state_dir, agent, chat_id, after_msg_id=None, limit=DEFAULT_LIMIT):
+def read_chat(state_dir, agent, chat_id, after_msg_id=None,
+              limit=stateio.DEFAULT_LIMIT):
     with _connect(state_dir) as conn:
         membership = _membership(conn, chat_id, agent)
         if membership is None or membership["left_round"] is not None:
-            return _error("unknown chat")
+            return stateio.error("unknown chat")
         if after_msg_id is None:
             after = membership["last_read_msg_id"]
         else:
-            after, problem = _as_int(after_msg_id, "after_msg_id")
+            after, problem = stateio.as_int(after_msg_id, "after_msg_id")
             if problem:
-                return _error(problem)
-        limit, problem = _as_int(limit if limit is not None else DEFAULT_LIMIT,
-                                 "limit")
+                return stateio.error(problem)
+        limit, problem = stateio.as_limit(limit)
         if problem:
-            return _error(problem)
-        limit = max(1, min(limit, MAX_LIMIT))
+            return stateio.error(problem)
         rows = conn.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id > ? "
             "ORDER BY msg_id LIMIT ?", (chat_id, after, limit)).fetchall()
         total_chars = sum(len(row["text"]) for row in rows)
         if total_chars > READ_LIMIT_CHARS:
-            return _error("requested range exceeds read limit — narrow it")
+            return stateio.error("requested range exceeds read limit — narrow it")
         messages = [{"msg_id": row["msg_id"], "from": row["sender"],
                      "text": row["text"], "ts": row["ts"],
                      "reply_to": row["reply_to"]} for row in rows]
@@ -229,53 +269,51 @@ def read_chat(state_dir, agent, chat_id, after_msg_id=None, limit=DEFAULT_LIMIT)
 
 def send_message(state_dir, agent, chat_id, content, reply_to=None, round_n=0):
     if not isinstance(content, str):
-        return _error("content must be a string")
+        return stateio.error("content must be a string")
     if not content:
-        return _error("empty content")
+        return stateio.error("empty content")
     if len(content) > MAX_MSG_CHARS:
-        return _error("content exceeds 2000 tokens")
+        return stateio.error("content exceeds 2000 tokens")
     reply = None
     if reply_to is not None:
-        reply, problem = _as_int(reply_to, "reply_to")
+        reply, problem = stateio.as_int(reply_to, "reply_to")
         if problem:
-            return _error(problem)
+            return stateio.error(problem)
     with _connect(state_dir) as conn:
         membership = _membership(conn, chat_id, agent)
         if membership is None or membership["left_round"] is not None:
-            return _error("unknown chat")
+            return stateio.error("unknown chat")
         if reply is not None:
             target = conn.execute(
                 "SELECT msg_id FROM messages WHERE msg_id = ? AND chat_id = ?",
                 (reply, chat_id)).fetchone()
             if target is None:
-                return _error(f"unknown reply_to: {reply}")
+                return stateio.error(f"unknown reply_to: {reply}")
         cursor = conn.execute(
             "INSERT INTO messages (chat_id, sender, text, ts, reply_to) "
             "VALUES (?, ?, ?, ?, ?)",
             (chat_id, agent, content, time.time(), reply))
         msg_id = cursor.lastrowid
         # Sending does not advance last_read: own messages never count as
-        # unread (see _unread_rows), and advancing here would swallow other
-        # agents' unread messages that were not read yet.
+        # unread, and advancing here would swallow other agents' unread
+        # messages that were not read yet.
     return {"msg_id": msg_id}
 
 
 def search_messages(state_dir, agent, pattern, chat_id=None, from_agent=None,
-                    limit=DEFAULT_LIMIT):
+                    limit=stateio.DEFAULT_LIMIT):
     if not isinstance(pattern, str) or not pattern:
-        return _error("empty pattern")
-    limit, problem = _as_int(limit if limit is not None else DEFAULT_LIMIT,
-                             "limit")
+        return stateio.error("empty pattern")
+    limit, problem = stateio.as_limit(limit)
     if problem:
-        return _error(problem)
-    limit = max(1, min(limit, MAX_LIMIT))
+        return stateio.error(problem)
     escaped = (pattern.replace("\\", "\\\\").replace("%", "\\%")
                .replace("_", "\\_"))
     with _connect(state_dir) as conn:
         if chat_id is not None:
             membership = _membership(conn, chat_id, agent)
             if membership is None or membership["left_round"] is not None:
-                return _error("unknown chat")
+                return stateio.error("unknown chat")
         query = ("SELECT m.* FROM messages m JOIN participants p "
                  "ON p.chat_id = m.chat_id "
                  "WHERE p.agent = ? AND p.left_round IS NULL "
@@ -291,10 +329,10 @@ def search_messages(state_dir, agent, pattern, chat_id=None, from_agent=None,
         params.append(limit)
         rows = conn.execute(query, params).fetchall()
     snippets = [{"msg_id": row["msg_id"], "chat_id": row["chat_id"],
-                 "from": row["sender"], "preview": _preview(row["text"]),
+                 "from": row["sender"], "preview": stateio.preview(row["text"]),
                  "ts": row["ts"]} for row in rows]
-    if sum(len(s["preview"]) for s in snippets) > READ_LIMIT_CHARS:
-        return _error("requested range exceeds read limit — narrow it")
+    if sum(len(snippet["preview"]) for snippet in snippets) > READ_LIMIT_CHARS:
+        return stateio.error("requested range exceeds read limit — narrow it")
     return {"snippets": snippets}
 
 
@@ -302,7 +340,7 @@ def leave_chat(state_dir, agent, chat_id, round_n=0):
     with _connect(state_dir) as conn:
         membership = _membership(conn, chat_id, agent)
         if membership is None or membership["left_round"] is not None:
-            return _error("unknown chat")
+            return stateio.error("unknown chat")
         conn.execute(
             "UPDATE participants SET left_round = ? "
             "WHERE chat_id = ? AND agent = ?", (int(round_n), chat_id, agent))
@@ -328,11 +366,11 @@ def unread_info(state_dir, agent) -> list[dict]:
             preview, sender, mention = None, None, False
             if len(participants) == 2:
                 last = unread[-1]
-                preview, sender = _preview(last["text"]), last["sender"]
+                preview, sender = stateio.preview(last["text"]), last["sender"]
             else:
                 for candidate in reversed(unread):
                     if _mentions(candidate["text"], agent):
-                        preview = _preview(candidate["text"])
+                        preview = stateio.preview(candidate["text"])
                         sender = candidate["sender"]
                         mention = True
                         break
@@ -340,7 +378,7 @@ def unread_info(state_dir, agent) -> list[dict]:
                           "unread": len(unread), "preview": preview,
                           "sender": sender, "mention": mention,
                           "ts": unread[-1]["ts"]})
-    items.sort(key=lambda i: (-i["ts"], i["chat_id"]))
+    items.sort(key=lambda item: (-item["ts"], item["chat_id"]))
     return items
 
 
@@ -365,16 +403,23 @@ def unread_counts(state_dir, agent) -> dict[str, int]:
             for item in unread_info(state_dir, agent)}
 
 
+def render_section(state_dir, agent, round_n=0, cfg=None) -> str:
+    """Context-section hook: unread chats and @mentions."""
+    return render_notifications(state_dir, agent)
+
+
 # --------------------------------------------------------------------------- #
-# Tool dispatcher (same shape as memory.apply)
+# Tool dispatcher
 # --------------------------------------------------------------------------- #
 
-def apply(state_dir, agent, op, args, round_n=0, known_agents=None):
+def apply(state_dir, agent, op, args, *, round_n=0, known_agents=None,
+          agent_states=None, cfg=None, clock=None) -> dict:
+    """Tool dispatcher; the extra keyword arguments are the subsystem protocol."""
     args = args or {}
     if op == "create_chat":
         participants = args.get("participants")
         if not isinstance(participants, list):
-            return _error("participants must be a list of agent names")
+            return stateio.error("participants must be a list of agent names")
         return create_chat(state_dir, agent, participants,
                            title=args.get("title", ""),
                            force=bool(args.get("force", False)),
@@ -384,7 +429,7 @@ def apply(state_dir, agent, op, args, round_n=0, known_agents=None):
     if op == "read_chat":
         return read_chat(state_dir, agent, args.get("chat_id"),
                          after_msg_id=args.get("after_msg_id"),
-                         limit=args.get("limit", DEFAULT_LIMIT))
+                         limit=args.get("limit", stateio.DEFAULT_LIMIT))
     if op == "send_message":
         return send_message(state_dir, agent, args.get("chat_id"),
                             args.get("content", ""),
@@ -393,7 +438,7 @@ def apply(state_dir, agent, op, args, round_n=0, known_agents=None):
         return search_messages(state_dir, agent, args.get("pattern", ""),
                                chat_id=args.get("chat_id"),
                                from_agent=args.get("from_agent"),
-                               limit=args.get("limit", DEFAULT_LIMIT))
+                               limit=args.get("limit", stateio.DEFAULT_LIMIT))
     if op == "leave_chat":
         return leave_chat(state_dir, agent, args.get("chat_id"), round_n=round_n)
-    return _error(f"unknown chat op: {op}")
+    return stateio.error(f"unknown chat op: {op}")

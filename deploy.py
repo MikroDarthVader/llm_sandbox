@@ -1,89 +1,91 @@
-import argparse, json, re, shutil, sys
+"""Deploy the current environment into a named world.
+
+`python deploy.py <name>` copies every file listed in manifest.json into
+`worlds/<name>` atomically. Without a name the next `world_NNN` is created.
+The entry point stays a thin wrapper: layout rules live in scripts/worlds.py so
+deploy, run and the setup smoke test cannot drift apart.
+"""
+import argparse
+import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-WORLDS = "worlds"
-_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_RESERVED = {"CON", "PRN", "AUX", "NUL"} | \
-            {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import worlds  # noqa: E402  (the entry script sets up its own import path)
+
+
+def _fail(message: str):
+    sys.exit(f"error: {message}")
 
 
 def load_manifest():
-    mf = ROOT / "manifest.json"
-    if not mf.is_file(): sys.exit("error: manifest.json not found")
-    try:
-        items = json.loads(mf.read_text(encoding="utf-8")).get("include")
-    except (OSError, json.JSONDecodeError) as exc:
-        sys.exit(f"error: bad manifest: {exc}")
-    if not isinstance(items, list) or not items: sys.exit("error: bad manifest")
-    return items
+    return worlds.load_manifest(ROOT)
 
 
 def next_world_name(base):
-    """world_NNN where N is the highest existing worlds/world_<digits> + 1."""
-    nums = [int(m.group(1)) for p in base.iterdir()
-            if p.is_dir() and (m := re.fullmatch(r"world_(\d+)", p.name))]
-    return f"world_{max(nums, default=0) + 1:03d}"
+    return worlds.next_world_name(base)
 
 
-def valid_name(name):
-    """A world name is a flat, Docker-safe path component."""
-    return (isinstance(name, str) and bool(_NAME_RE.fullmatch(name))
-            and not name.endswith(".")
-            and name.upper().split(".")[0] not in _RESERVED)
+def valid_name(name: str) -> bool:
+    return worlds.valid_name(name)
 
 
-def display(path):
-    """Target relative to ROOT when inside it, absolute otherwise."""
-    try:
-        return path.relative_to(ROOT).as_posix()
-    except ValueError:
-        return str(path)
+def display(path) -> str:
+    return worlds.display(ROOT, path)
 
 
 def main():
-    ap = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description="Deploy the current environment into a named world.")
-    ap.add_argument("name", nargs="?", default=None,
-                    help="world name (default: next worlds/world_NNN)")
-    args = ap.parse_args()
-    items = load_manifest()
-    base = ROOT / WORLDS
+    parser.add_argument("name", nargs="?", default=None,
+                        help="world name (default: next worlds/world_NNN)")
+    args = parser.parse_args()
+
+    try:
+        items = load_manifest()
+    except worlds.ManifestError as exc:
+        _fail(str(exc))
+    base = ROOT / worlds.WORLDS_DIR
     try:
         base.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        sys.exit(f"error: cannot create {base}: {exc}")
+        _fail(f"cannot create {base}: {exc}")
+
     if args.name is None:
         name = next_world_name(base)
     else:
         name = args.name
         if not valid_name(name):
-            sys.exit(f"error: invalid world name: {name} (use letters, digits, "
-                     ". _ - only)")
-    dst = (base / name).resolve()
-    if dst.exists() and (not dst.is_dir() or any(dst.iterdir())):
-        sys.exit(f"error: target not empty: {dst}")
-    tmp = dst.with_name(dst.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
+            _fail(f"invalid world name: {name} (use letters, digits, . _ - only)")
+    target = (base / name).resolve()
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        _fail(f"target not empty: {target}")
+
+    staging = target.with_name(target.name + ".tmp")
+    shutil.rmtree(staging, ignore_errors=True)
     try:
-        tmp.mkdir(parents=True)
+        staging.mkdir(parents=True)
     except OSError as exc:
-        sys.exit(f"error: cannot create {tmp}: {exc}")
-    copied = 0
+        _fail(f"cannot create {staging}: {exc}")
+
     try:
-        for rel in items:
-            src = ROOT / rel
-            if not src.is_file(): print(f"  skip: {rel}"); continue
-            out = tmp / rel; out.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, out); copied += 1
-        if copied == 0: sys.exit("error: nothing to deploy")
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists(): dst.rmdir()      # existing empty target: fine
-        tmp.rename(dst)
+        copied, total, skipped = worlds.copy_manifest(ROOT, staging, items)
+        for relative in skipped:
+            print(f"  skip: {relative}")
+        if copied == 0:
+            _fail("nothing to deploy")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.rmdir()                    # an existing empty target is fine
+        staging.rename(target)
     except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True); raise
-    print(f"deployed {copied}/{len(items)} -> {dst}")
-    print(f"launch: cd {display(dst)} && python run.py")
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    print(f"deployed {copied}/{total} -> {target}")
+    print(f"launch: cd {display(target)} && python run.py")
 
 
-if __name__ == "__main__": main()
+if __name__ == "__main__":
+    main()

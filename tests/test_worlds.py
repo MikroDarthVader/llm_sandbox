@@ -8,12 +8,12 @@ import contextlib
 import importlib.util
 import io
 import json
-import os
 import sys
 from pathlib import Path
 from unittest import mock
 
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testkit import REPO, check, chdir, finish, workdir  # noqa: E402  (import path set above)
 
 
 def load(name, filename):
@@ -27,46 +27,9 @@ def load(name, filename):
 deploy = load("worlds_deploy_mod", "deploy.py")
 run = load("worlds_run_mod", "run.py")
 
-# A work directory inside the repository, not in %TEMP%: mkdtemp creates a
-# directory whose DACL only lists the user, and the sandbox token is denied.
-WORK = REPO / f".test_tmp_worlds_{os.getpid()}"
-WORK.mkdir(exist_ok=True)
-_seq = 0
-
-
-def workdir() -> Path:
-    global _seq
-    _seq += 1
-    path = WORK / f"case{_seq}"
-    path.mkdir()
-    return path
-
-
-failures = []
-checks = 0
-
-
-def check(name, condition, detail=""):
-    global checks
-    checks += 1
-    print(f"[{'ok  ' if condition else 'FAIL'}] {name}"
-          f"{(' - ' + str(detail)) if detail else ''}")
-    if not condition:
-        failures.append(name)
-
 
 def snippet(out, lines=2):
     return " | ".join(out.strip().splitlines()[:lines])
-
-
-@contextlib.contextmanager
-def chdir(path):
-    old = Path.cwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(old)
 
 
 def invoke(module, root, argv):
@@ -326,8 +289,4 @@ check("run: cfg.json without container.image -> ubuntu:22.04",
       calls and calls[0][1]["env"]["CONTAINER_IMAGE"] == "ubuntu:22.04",
       calls[0][1]["env"].get("CONTAINER_IMAGE") if calls else "no subprocess call")
 
-print()
-if failures:
-    print(f"FAILED: {len(failures)} -> {failures}")
-    sys.exit(1)
-print(f"all {checks} worlds checks passed")
+finish("worlds checks")
