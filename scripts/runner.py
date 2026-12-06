@@ -129,12 +129,17 @@ class Logger:
     def generation(self, name, stats):
         ttft = f"{stats['ttft_s']:.2f}s" if stats["ttft_s"] is not None else "-"
         think = f", think {stats['reasoning']}" if stats.get("reasoning") else ""
-        print(f"\n      [gen: {stats['tokens']} tok{think}, ttft {ttft}"
-              f"{' , ABORTED' if stats['aborted'] else ''}]")
-        self._j("gen", agent=name, text="".join(self._buf.pop(name, [])),
+        calls = len(stats.get("tool_calls") or [])
+        tool_part = f", {calls} tool call(s)" if calls else ""
+        text = "".join(self._buf.pop(name, []))
+        empty = not text and not calls and not stats["aborted"]
+        print(f"\n      [gen: {stats['tokens']} tok{think}{tool_part}, ttft {ttft}"
+              f"{' , ABORTED' if stats['aborted'] else ''}"
+              f"{' , EMPTY' if empty else ''}]")
+        self._j("gen", agent=name, text=text,
                 tokens=stats["tokens"], reasoning=stats.get("reasoning", 0),
                 ttft_s=stats["ttft_s"], aborted=stats["aborted"],
-                finish=stats.get("finish"))
+                finish=stats.get("finish"), calls=calls, empty=empty)
         if stats.get("reasoning_text"):
             self.reasoning(name, stats["reasoning_text"])
 

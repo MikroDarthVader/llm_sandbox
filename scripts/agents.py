@@ -88,9 +88,9 @@ class LLMAgent:
                                   "timeout", actions, note=f"{tokens} tok")
             text, stats = self._chat(messages, clock, log, TOOLS_SCHEMA)
             tokens += stats["tokens"]
+            log.generation(self.name, stats)      # every request, tool or final
 
             if stats["aborted"]:
-                log.generation(self.name, stats)
                 return TurnResult(self.name, clock.budget_s, clock.elapsed(),
                                   "timeout", actions, note=f"{tokens} tok")
 
@@ -113,11 +113,8 @@ class LLMAgent:
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": json.dumps(result,
                                                            ensure_ascii=False)})
-                if stats.get("reasoning_text"):
-                    log.reasoning(self.name, stats["reasoning_text"])
                 continue                    # next generation, append-only
 
-            log.generation(self.name, stats)
             return TurnResult(self.name, clock.budget_s, clock.elapsed(),
                               "done", actions, note=f"{tokens} tok")
 

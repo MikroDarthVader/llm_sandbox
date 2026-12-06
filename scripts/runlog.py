@@ -176,8 +176,13 @@ def _generation(record: dict) -> str:
     stats = (f"{record.get('tokens', 0)} chunks · reasoning {record.get('reasoning', 0)}"
              f" · ttft {record.get('ttft_s')}" if record.get("ttft_s") is not None
              else f"{record.get('tokens', 0)} chunks")
+    calls = record.get("calls") or 0
+    if calls:
+        stats += f" · {calls} tool call(s)"
     if record.get("aborted"):
         stats += " · ABORTED"
+    if record.get("empty"):
+        stats += " · EMPTY (EOS)"
     if record.get("finish"):
         stats += f" · finish={record.get('finish')}"
     text = record.get("text") or "(empty response)"

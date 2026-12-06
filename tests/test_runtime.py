@@ -111,12 +111,23 @@ with mock.patch.object(runner, "STATE", layout_root):
     logger.generation("A", {"tokens": 1, "reasoning": 2, "ttft_s": 0.1,
                             "aborted": False, "finish": "stop",
                             "reasoning_text": "hidden why"})
+    logger.generation("A", {"tokens": 5, "reasoning": 0, "ttft_s": 0.2,
+                            "aborted": False, "finish": "tool_calls",
+                            "tool_calls": [{"id": "c1", "type": "function",
+                                            "function": {"name": "list_agents",
+                                                         "arguments": "{}"}}]})
     logger.gov("proposal 1 applied")
     logger._f.close()
-    events = [json.loads(line)["event"] for line in
-              (layout_root / "logs" / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    records = [json.loads(line) for line in
+               (layout_root / "logs" / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [record["event"] for record in records]
+    gens = [record for record in records if record["event"] == "gen"]
     check("journal: reasoning text is its own event", "reasoning" in events, events)
     check("journal: gov lines are their own event", "gov" in events, events)
+    check("journal: every generation is its own event with calls/empty flags",
+          len(gens) == 2
+          and gens[0]["calls"] == 0 and gens[0]["empty"] is True
+          and gens[1]["calls"] == 1 and gens[1]["empty"] is False, gens)
 buffer = io.StringIO()
 runner._stop["flag"] = True
 try:
@@ -409,12 +420,14 @@ class FlakyClient:
 class EchoLog:
     def __init__(self):
         self.prompts = []
+        self.gens = []
 
     def prompt(self, name, round_n, budget, sections, user):
         self.prompts.append((name, round_n, budget, list(sections), user))
 
     def piece(self, *a, **k): pass
-    def generation(self, *a, **k): pass
+    def generation(self, name, stats):
+        self.gens.append(dict(stats))
     def tool(self, *a, **k): pass
     def warn(self, *a, **k): pass
 
@@ -434,6 +447,43 @@ check("agent: the turn logs its personal prompt once",
       turn_log.prompts)
 check("agent: the logged prompt carries the user message",
       "Your name: Alice" in turn_log.prompts[0][4])
+check("agent: one generation event per LLM response",
+      len(turn_log.gens) == 1, turn_log.gens)
+
+
+class ToolThenTextClient:
+    """First response asks for a host tool, the second one finishes the turn."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, clock, **kwargs):
+        self.calls += 1
+        if self.calls == 1:
+            return "", {"tokens": 3, "reasoning": 0, "aborted": False,
+                        "ttft_s": 0.01, "finish": "tool_calls",
+                        "tool_calls": [{"id": "call_1", "type": "function",
+                                        "function": {"name": "list_agents",
+                                                     "arguments": "{}"}}]}
+        return "done", {"tokens": 1, "reasoning": 0, "aborted": False,
+                        "ttft_s": 0.01, "finish": "stop", "tool_calls": []}
+
+
+loop_dir = workdir("agent-loop")
+loop_client = ToolThenTextClient()
+loop_agent = agents.LLMAgent(core.AgentState("Alice"), loop_client,
+                             {"llm": {"max_tokens": 10}}, "system", "task", "",
+                             state_dir=str(loop_dir), agent_names=["Alice"])
+loop_log = EchoLog()
+loop_result = loop_agent.take_turn(core.TurnClock(5.0), 1, loop_log)
+check("agent: a tool-call turn runs the tool and generates again",
+      loop_result.ended_by == "done" and loop_result.actions == 1
+      and loop_client.calls == 2, loop_result)
+check("agent: tool-call and final generations are logged separately",
+      len(loop_log.gens) == 2
+      and len(loop_log.gens[0]["tool_calls"]) == 1
+      and loop_log.gens[1]["tool_calls"] == [],
+      loop_log.gens)
 
 # --- worlds: deploy naming, cwd-only run, one writer --------------------
 repo = workdir("repo")
