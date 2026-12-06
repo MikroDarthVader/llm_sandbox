@@ -10,12 +10,12 @@ GPU, ключ) живут в `setup.json` и здесь не дублируют�
 
 | Работает | Не работает / ограничено |
 |---|---|
-| Раунды: apply → work → close, бюджеты из голосов прошлого раунда, fallback `pool/N` ([round.py:71-95](../scripts/round.py#L71-L95), [gov.py:215-227](../scripts/gov.py#L215-L227)) | LIFE: пул имён, grace-раунды, реальный архив/спавн, трекинг ссылок |
+| Раунды: apply → work → close, бюджеты из голосов прошлого раунда, fallback `pool/N` ([round.py:71-95](../scripts/round.py#L71-L95), [gov.py:217-229](../scripts/gov.py#L217-L229)) | LIFE: пул имён, grace-раунды, реальный архив/спавн, трекинг ссылок |
 | LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry, `--api-key` ([llm.py:46-150](../scripts/llm.py#L46-L150), [agents.py:27-130](../scripts/agents.py#L27-L130)) | USER: ответ пользователя; сейчас только inbox и broadcast |
 | 21 тулза: `run_bash`, memory×3, чаты×6, GOV×8, state×3 ([tools.py:24-40](../scripts/tools.py#L24-L40)) | PROMPT: целевая конституция и genesis; текущий промпт содержит дефекты (§7) |
 | Память агента на хосте, 1600 символов, атомарная запись ([memory.py](../scripts/memory.py)) | Токенизатор: лимиты в символах, не в токенах |
 | SOCIAL: чаты в SQLite, приватность, лимиты, unread-уведомления ([social.py](../scripts/social.py)) | Per-round safety timeout; учёт изменений среды |
-| GOV: `vote_budget`/`get_budget_votes`, proposals spawn/archive/request-to-user, кворум, доставки ([gov.py](../scripts/gov.py)) | Спавн только в очередь, архив только меняет статус; `terminating` продолжает ходить (§7) |
+| GOV: `vote_budget`/`get_budget_votes`, proposals spawn/archive/request-to-user, кворум, доставки ([gov.py](../scripts/gov.py)) | spawn/archive не применяются: apply сообщает `not implemented` (§7) |
 | SEC: `cap_drop: ALL` + 9 add-back, `no-new-privileges`, ключ LLM вне контейнера ([docker-compose.yml](../docker-compose.yml)) | Изоляция — guardrail, не крепость: сборка без `--api-key` даёт предупреждение; `wrong-key`/`unknown` могут не чиниться, `run.py` может принять открытый сервер (§7) |
 | Персистентность мира: `world_state/world.json` + resume; lock на мир; preflight llama-server ([runner.py](../scripts/runner.py), [run.py](../run.py)) | Полный аудит прогонов: артефакты не сохраняются в репозитории (§9) |
 | deploy → `worlds/<имя>`, `run.py` запускает текущий каталог ([deploy.py](../deploy.py), [run.py](../run.py)) | Манифест не валидирует пути; вложенный `worlds/` при деплое из мира; коллизия имён контейнеров |
@@ -77,8 +77,9 @@ llm_sandbox/
 - **close** — `gov.close_phase`: proposals с истёкшим окном решаются, результаты ставятся в
   очередь на следующий apply.
 
-Живые — **все** агенты: фильтра по статусу нет ([round.py:50-68](../scripts/round.py#L50-L68)),
-поэтому `terminating` продолжает ходить. Пустой мир — валидный конец: `run_round` возвращает
+Живые — **все** агенты: фильтра по статусу нет ([round.py:50-68](../scripts/round.py#L50-L68));
+статус `terminating` сейчас никем не выставляется (archive — заглушка, §3.6). Пустой мир —
+валидный конец: `run_round` возвращает
 пустой отчёт без деления на ноль, раннер печатает `[done] no agents left`.
 `rounds` в `cfg.json` — абсолютная цель мира, а не «сыграть ещё N»; CLI-переопределения нет.
 Доигранный мир при повторном запуске молча завершается, сводки нет.
@@ -160,10 +161,10 @@ system message. Снимок берётся **в начале хода**, поэ
 
 **Бюджет.** `TOTAL = budget.total_pool_s`, `MROT = budget.mrot_s`, `D = TOTAL − N×MROT`.
 Каждый живой отдаёт свою долю `D/N`, размазывая её поровну между выбранными именами; за себя
-голосовать нельзя, один голос за раунд, изменить нельзя ([gov.py:174-201](../scripts/gov.py#L174-L201)).
+голосовать нельзя, один голос за раунд, изменить нельзя ([gov.py:176-203](../scripts/gov.py#L176-L203)).
 Если агент не голосовал, его доля размазывается по всем живым, **включая его самого**
-([gov.py:133-148](../scripts/gov.py#L133-L148)); если не голосовал никто — равный `TOTAL/N`.
-Бюджет = `MROT + доля`; при `D ≤ 0` — равный split ([gov.py:151-171](../scripts/gov.py#L151-L171)).
+([gov.py:135-150](../scripts/gov.py#L135-L150)); если не голосовал никто — равный `TOTAL/N`.
+Бюджет = `MROT + доля`; при `D ≤ 0` — равный split ([gov.py:153-173](../scripts/gov.py#L153-L173)).
 Голоса раунда `N` определяют бюджеты `N+1`; `get_budget_votes` показывает проценты от `D` по
 голосам **текущего** раунда (то есть распределение следующего), `your_vote` и `equal_split`.
 Отрицательный бюджет недостижим: бюджет не меньше MROT, а `TurnClock.remaining()` клампится в 0.
@@ -175,20 +176,22 @@ system message. Снимок берётся **в начале хода**, поэ
 Кворум — `ceil(число живых не-авторов / 3)`, считается только по чужим голосам. Проход —
 `чужих голосов >= кворум` **и** `yes > no`, где `yes/no` — все записанные голоса, включая
 авто-`yes` автора; это те же счётчики, что показывает `list_proposals`/`read_proposal`, так что
-вердикт и счётчики не расходятся ([gov.py:379-414](../scripts/gov.py#L379-L414),
-[gov.py:245-249](../scripts/gov.py#L245-L249)).
+вердикт и счётчики не расходятся ([gov.py:381-416](../scripts/gov.py#L381-L416),
+[gov.py:247-251](../scripts/gov.py#L247-L251)).
 Ничья → отказ. При N=1 кворум 0, и авто-`yes` проходит сам — диктатура, задокументированная
 в `roadmap.md` §4.
 
 Результаты анонимны (только счётчики) и доставляются автору и всем голосовавшим; голос работает
 как подписка. Открытые proposals и события раунда рендерятся всем. Применение:
-- `spawn` → `spawn_queue`, агент не создаётся (ждёт LIFE); агентский текст «arrives with LIFE»
-  виден проголосовавшим — это утечка внутреннего этапа (§7);
-- `archive` → статус `terminating`, grace нет, агент продолжает ходить (LIFE);
+- `spawn` → `not implemented`: агент не создаётся, очередь не ведётся;
+- `archive` → `not implemented`: статус и права агента не меняются;
 - `request-to-user` (legacy `admin`) → строка в `world_state/admin/inbox.jsonl`; ответ
   пользователя и доставка автору/голосовавшим — план USER.
-Одновременные proposals сортируются по марже, затем раунду создания, затем id; второй archive
-по той же цели отклоняется. Спавн проверяет `TOTAL/(N+1) >= MROT`, иначе «team at max size».
+Агентский текст применения заглушек — «Proposal N (type): not implemented», без имени этапа и
+без обещания смерти/спавна (E2). Спавн при создании проверяет `TOTAL/(N+1) >= MROT`, иначе
+«team at max size»; на apply пул перепроверяется, при нехватке — «not applied: team at max size».
+Одновременные proposals применяются в порядке маржи, затем раунда создания, затем id; у заглушек
+порядок влияет только на порядок событий, второй archive по той же цели не отклоняется.
 
 ### 3.7 Персистентность, пауза, broadcast
 
@@ -406,23 +409,22 @@ Prefill деградирует с длиной контекста: `R(n) = 1 / (
 
 | # | Уровень | Дефект | Улика |
 |---|---|---|---|
-| D1 | P0 | Archive только меняет статус: grace нет, `terminating` продолжает ходить; spawn только в очередь, хотя целевое — проверка при apply без очереди | [gov.py:461-493](../scripts/gov.py#L461-L493), [round.py:50-68](../scripts/round.py#L50-L68), [core.py:69-70](../scripts/core.py#L69-L70) |
-| D2 | P0 | Промпт противоречит механике: «everything else forgotten» при сохраняющихся файлах/чатах; «10 rounds» хардкодом; `list_agents` включает себя; нет фактов «интернет/root/один пользователь», нет «это не чат» и семантики хода, нет фиксированного блока задачи, `preview`/`_meta` не описаны один раз; рекламируются канал к пользователю/spawn без эффекта; задача — микротест `notes.txt`, а не реальная (U-006) | [base_system.md:3-25](../prompts/base_system.md#L3-L25), [user_task.md](../prompts/user_task.md) |
-| D3 | P0 | В агентский текст попадает внутренний этап `LIFE` («spawn approved… arrives with LIFE») | [gov.py:472](../scripts/gov.py#L472) |
-| D4 | P1 | `run.py` не отличает открытый сервер от keyed, если ключ в кеше есть: 200 с ключом → мир запускается. Решение: keyless-проба + предупреждение `[env]`, не отказ (E4) | [run.py:100-103](../run.py#L100-L103) |
-| D5 | P1 | `setup.py` при сборке без `--api-key` только предупреждает; `wrong-key`/`unknown` — предупреждение и `ok`; `--smoke` при 2xx из контейнера только предупреждает. `open` при обычном прогоне перезапускается с ключом, но при `--check`/`--no-start` — `fail` | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
-| D6 | P1 | `_meta.remaining_budget_s` считается до вызова инструмента; bash режет команду 30 s, хотя нормативно отдельного лимита нет — только остаток бюджета (E3) | [tools.py:53](../scripts/tools.py#L53), [tools.py:88-89](../scripts/tools.py#L88-L89) |
-| D7 | P1 | Resume после Ctrl+C откатывает только номер раунда; голоса, proposals и файлы в контейнере остаются | [runner.py:346-361](../scripts/runner.py#L346-L361), [gov.py:174-201](../scripts/gov.py#L174-L201) |
-| D8 | P1 | `setup.py` после реального L1-прогона печатает в отчёте `smoke: compose only` | [setup.py:2945](../setup.py#L2945) |
-| D9 | P1 | Манифест не валидирует пути: абсолютная запись/`..` может вывести копирование за цель; деплой из мира создаёт вложенный `worlds/`; имя контейнера = basename | [worlds.py:103-121](../scripts/worlds.py#L103-L121), [run.py:157](../run.py#L157) |
-| D10 | P1 | Lock берётся после `ensure_environment`: два `run.py` могут оба запустить `setup.py` | [run.py:147-155](../run.py#L147-L155) |
-| D11 | P2 | Синтаксически валидный, но schema-битый `agents/<name>.json` может уронить ход; битый JSON — уже нет | [memory.py:56-69](../scripts/memory.py#L56-L69) |
-| D12 | P2 | Буфер генерации не очищается при ошибке LLM и может протечь в следующий `gen` | [runner.py:121-139](../scripts/runner.py#L121-L139), [agents.py:85-122](../scripts/agents.py#L85-L122) |
-| D13 | P2 | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
-| D14 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
-| D15 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
-| D16 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
-| D17 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
+| D1 | P0 | LIFE не реализован: spawn/archive голосуются, но `begin_round` применяет их как `not implemented` — агент не создаётся, статусы не меняются; агентский текст не обещает эффекта | [gov.py:463-489](../scripts/gov.py#L463-L489), [round.py:50-68](../scripts/round.py#L50-L68), [core.py:69-70](../scripts/core.py#L69-L70) |
+| D2 | P0 | Промпт противоречит механике: «everything else forgotten» при сохраняющихся файлах/чатах; «10 rounds» хардкодом; `list_agents` включает себя; нет фактов «интернет/root/один пользователь», нет «это не чат» и семантики хода, нет фиксированного блока задачи, `preview`/`_meta` не описаны один раз; рекламируется канал к пользователю без ответа; задача — микротест `notes.txt`, а не реальная (U-006) | [base_system.md:3-30](../prompts/base_system.md#L3-L30), [user_task.md](../prompts/user_task.md) |
+| D3 | P1 | `run.py` не отличает открытый сервер от keyed, если ключ в кеше есть: 200 с ключом → мир запускается. Решение: keyless-проба + предупреждение `[env]`, не отказ (E4) | [run.py:100-103](../run.py#L100-L103) |
+| D4 | P1 | `setup.py` при сборке без `--api-key` только предупреждает; `wrong-key`/`unknown` — предупреждение и `ok`; `--smoke` при 2xx из контейнера только предупреждает. `open` при обычном прогоне перезапускается с ключом, но при `--check`/`--no-start` — `fail` | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
+| D5 | P1 | `_meta.remaining_budget_s` считается до вызова инструмента; bash режет команду 30 s, хотя нормативно отдельного лимита нет — только остаток бюджета (E3) | [tools.py:53](../scripts/tools.py#L53), [tools.py:88-89](../scripts/tools.py#L88-L89) |
+| D6 | P1 | Resume после Ctrl+C откатывает только номер раунда; голоса, proposals и файлы в контейнере остаются | [runner.py:346-361](../scripts/runner.py#L346-L361), [gov.py:176-203](../scripts/gov.py#L176-L203) |
+| D7 | P1 | `setup.py` после реального L1-прогона печатает в отчёте `smoke: compose only` | [setup.py:2945](../setup.py#L2945) |
+| D8 | P1 | Манифест не валидирует пути: абсолютная запись/`..` может вывести копирование за цель; деплой из мира создаёт вложенный `worlds/`; имя контейнера = basename | [worlds.py:103-121](../scripts/worlds.py#L103-L121), [run.py:157](../run.py#L157) |
+| D9 | P1 | Lock берётся после `ensure_environment`: два `run.py` могут оба запустить `setup.py` | [run.py:147-155](../run.py#L147-L155) |
+| D10 | P2 | Синтаксически валидный, но schema-битый `agents/<name>.json` может уронить ход; битый JSON — уже нет | [memory.py:56-69](../scripts/memory.py#L56-L69) |
+| D11 | P2 | Буфер генерации не очищается при ошибке LLM и может протечь в следующий `gen` | [runner.py:121-139](../scripts/runner.py#L121-L139), [agents.py:85-122](../scripts/agents.py#L85-L122) |
+| D12 | P2 | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
+| D13 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
+| D14 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
+| D15 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
+| D16 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
 
 Ограничения, принятые сознательно: нет токенизатора (лимиты в символах); нет per-round safety
 timeout 900 s; нет учёта изменений среды; промпты — не целевая конституция; агенты заданы
@@ -449,7 +451,7 @@ memory/tools/runner/context/runlog; `worlds` — manifest/deploy/run/lock; `soci
 `compose` — соответствующие контракты. Точное число проверок не документируется: оно меняется.
 `test_setup.py` делает реальные локальные пробы (`nvidia-smi`, `netsh`, Ollama-блоб) — это
 исключение из «полностью офлайн», а не норма. Живой прогон с Docker/GPU/LLM — отдельный шаг
-(см. `working_notes.md` §2.3). При правке E1 (2026-12-06) все восемь наборов прогнаны и зелёные.
+(см. `working_notes.md` §2.3). При правках E1–E2 (2026-12-06) все восемь наборов прогнаны и зелёные.
 
 ## 9. Артефакты и раскладка
 

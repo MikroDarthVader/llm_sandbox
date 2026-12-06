@@ -124,7 +124,7 @@ def close_phase(world, state_dir, cfg) -> list[str]
 | `world_state/logs/log.jsonl` | `runner.Logger` | события по строке JSON | нет |
 | `world_state/agents/<name>.json` | `memory.py` | `{memory[], next_id}` | нет |
 | `world_state/chats.db` | `social.py` | SQLite | нет |
-| `world_state/gov.json` | `gov.py` | голоса, proposals, deliveries, events, spawn_queue | нет |
+| `world_state/gov.json` | `gov.py` | голоса, proposals, deliveries, events | нет |
 | `world_state/admin/inbox.jsonl` | `gov.py` (request-to-user; legacy `admin`) | строки JSON | нет |
 | `world_state/admin/broadcast.json` | `runner.py` (legacy broadcast) | `{for_round, text}` | нет |
 | `world_state/fs/` | агенты (bind-mount `/root`) | произвольные файлы | нет |
@@ -210,8 +210,9 @@ user   = "Your name: … Round N. Your budget: Xs." (+ broadcast) + task
 ## 7. Рецепты для следующих этапов
 
 ### LIFE (имена, спавн, grace)
-1. `scripts/life.py` по протоколу §2: имена из пула, `spawn_queue` из `gov.json` →
-   `AgentState` в `world_state/world.json`, `grace_rounds_left`, архив terminating.
+1. `scripts/life.py` по протоколу §2: имена из пула, passed spawn/archive из `gov.json` →
+   `AgentState` в `world_state/world.json`, `grace_rounds_left`, архив terminating; проверка
+   `TOTAL/(N+1) >= MROT` при применении spawn.
 2. Подключить: `tools.SUBSYSTEMS += (life,)` (если нужны тулзы), при необходимости
    `context.CONTEXT_MODULES`; фазовый хук (`apply_phase`/`close_phase`) в `round.py`.
 3. `manifest.json` += `scripts/life.py`; `prompts/base_system.md` — только интерфейс;

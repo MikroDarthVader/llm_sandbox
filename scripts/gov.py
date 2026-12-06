@@ -48,15 +48,17 @@ TOOLS_SCHEMA = [
         "name": "propose_spawn",
         "description": "Propose adding a new agent with a sponsor prompt. "
                        "The proposal is voted on by the others; its id is "
-                       "returned together with the round it closes.",
+                       "returned together with the round it closes. Not "
+                       "implemented yet: passing it creates no agent.",
         "parameters": {"type": "object", "properties": {
             "prompt_extra": {"type": "string",
                              "description": "text for the new agent's prompt"}},
             "required": ["prompt_extra"]}}},
     {"type": "function", "function": {
         "name": "propose_archive",
-        "description": "Propose making another agent terminating (grace period "
-                       "first). The reason is shown to voters.",
+        "description": "Propose removing another agent. The reason is shown "
+                       "to voters. Not implemented yet: passing it changes "
+                       "nothing.",
         "parameters": {"type": "object", "properties": {
             "target_name": {"type": "string"},
             "reason": {"type": "string"}},
@@ -103,7 +105,7 @@ def _path(state_dir) -> Path:
 
 def _default() -> dict:
     return {"budget_votes": {}, "proposals": [], "next_proposal_id": 1,
-            "deliveries": [], "events": {}, "spawn_queue": []}
+            "deliveries": [], "events": {}}
 
 
 def _load(state_dir) -> dict:
@@ -284,7 +286,7 @@ def propose_archive(state_dir, agent, round_n, target_name, reason,
     if target_name == agent:
         return stateio.error("self-archive not allowed")
     if statuses[target_name] == "terminating":
-        return stateio.error("target already terminating")
+        return stateio.error("target already archived")
     return _create(state_dir, agent, "archive",
                    {"target_name": target_name,
                     "reason": "" if reason is None else str(reason)},
@@ -422,8 +424,8 @@ def begin_round(state_dir, world, round_n, cfg: dict | None = None) -> list[str]
     mrot = float(budget.get("mrot_s", DEFAULT_MROT_S))
     data = _load(state_dir)
     outcomes: list[str] = []
-    # Simultaneous proposals on one target: bigger margin first, then older,
-    # then id - the later ones then fail with "target already terminating".
+    # Simultaneous proposals: bigger margin first, then older, then id. The
+    # stubs have no effects, so the order only shapes the outcome lines.
     passed = [proposal for proposal in data.get("proposals", [])
               if proposal.get("status") == "passed"
               and proposal.get("applied_round") is None]
@@ -436,7 +438,7 @@ def begin_round(state_dir, world, round_n, cfg: dict | None = None) -> list[str]
         proposal["outcome"] = outcome
         for recipient in {proposal["proposer"], *proposal["votes"].keys()}:
             _deliver(data, recipient, int(round_n),
-                     f"Proposal {proposal['id']} ({proposal['type']}) applied: "
+                     f"Proposal {proposal['id']} ({proposal['type']}): "
                      f"{outcome}")
         outcomes.append(f"proposal {proposal['id']} ({proposal['type']}): "
                         f"{outcome}")
@@ -466,20 +468,14 @@ def _apply(state_dir, data: dict, proposal: dict, world, round_n: int,
     if kind == "spawn":
         if not _spawn_allowed(total_pool_s, mrot_s, len(alive)):
             return "not applied: team at max size"
-        data.setdefault("spawn_queue", []).append(
-            {"proposal_id": proposal["id"], "round": int(round_n),
-             "prompt_extra": params.get("prompt_extra", "")})
-        return "spawn approved (queued; agent creation arrives with LIFE)"
+        return "not implemented"
     if kind == "archive":
         target_name = params.get("target_name", "")
         target = next((state for state in world.agents
                        if state.name == target_name), None)
         if target is None:
             return f"not applied: unknown agent {target_name}"
-        if target.status == "terminating":
-            return "not applied: target already terminating"
-        target.status = "terminating"
-        return f"{target_name} is now terminating"
+        return "not implemented"
     if kind == "admin":
         inbox = Path(state_dir) / ADMIN_INBOX
         inbox.parent.mkdir(parents=True, exist_ok=True)

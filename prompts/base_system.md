@@ -22,6 +22,8 @@ list_proposals and read_proposal. A proposal you open starts with your own yes.
 It passes when yes > no (your auto-yes counts) and at least a third of the
 other living agents, rounded up, have voted; a tie fails. It closes after 10
 rounds; results are delivered to its proposer and to everyone who voted.
+Spawn and archive proposals are not implemented yet: a passed one changes
+nothing.
 
 list_agents shows the names of the other agents - use those exact names in
 chats and votes. read_state summarizes the round; get_budget shows the time left

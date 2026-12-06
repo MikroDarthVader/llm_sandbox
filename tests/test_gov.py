@@ -364,10 +364,10 @@ check("propose_archive: self-archive is refused",
       gov.propose_archive(str(archive_errors), "Alice", 1, "Alice", "x",
                           archive_statuses)
       == {"error": "self-archive not allowed"})
-check("propose_archive: already terminating target",
+check("propose_archive: an already archived target is refused",
       gov.propose_archive(str(archive_errors), "Alice", 1, "Carol", "x",
                           archive_statuses)
-      == {"error": "target already terminating"})
+      == {"error": "target already archived"})
 check("propose_archive: a live target is accepted",
       gov.propose_archive(str(archive_errors), "Alice", 1, "Bob", "x",
                           archive_statuses).get("proposal_id") == 1)
@@ -567,7 +567,7 @@ check("delivery: a rejected result carries REJECTED and matching counts",
 
 
 # --------------------------------------------------------------------------- #
-# 8. begin_round: archive, ordering by margin, spawn queue, admin inbox
+# 8. begin_round: not-implemented stubs, ordering by margin, admin inbox
 # --------------------------------------------------------------------------- #
 print("\n-- applying passed proposals --")
 apply_dir = workdir()
@@ -579,33 +579,40 @@ gov.vote_proposal(str(apply_dir), "Bob", archive_proposal["proposal_id"],
 gov.close_round(str(apply_dir), ALIVE3, 2)
 apply_world = core.WorldState(round=3, agents=apply_agents)
 outcomes = gov.begin_round(str(apply_dir), apply_world, 3, cfg())
-check("apply: archive mutates the WorldState agent status",
-      apply_world.agents[2].status == "terminating",
+check("apply: archive reports not implemented",
+      outcomes == ["proposal 1 (archive): not implemented"], outcomes)
+check("apply: archive does not change the world",
+      [agent.status for agent in apply_world.agents] == ["active"] * 3,
       [agent.status for agent in apply_world.agents])
-check("apply: the archive outcome mentions terminating",
-      len(outcomes) == 1 and "terminating" in outcomes[0], outcomes)
 applied_raw = load_json(str(apply_dir))["proposals"][0]
 check("apply: applied_round is recorded",
       applied_raw["applied_round"] == 3, applied_raw)
 check("apply: the outcome is recorded on the proposal",
-      "terminating" in applied_raw["outcome"], applied_raw["outcome"])
-check("apply: the applied outcome reaches the proposer",
-      any("applied:" in item for item in
-          gov.events_for(str(apply_dir), "Alice", 3)))
-check("apply: the applied outcome reaches voters",
-      any("applied:" in item for item in
-          gov.events_for(str(apply_dir), "Bob", 3)))
+      applied_raw["outcome"] == "not implemented", applied_raw["outcome"])
+check("apply: the not-implemented outcome reaches the proposer",
+      "Proposal 1 (archive): not implemented"
+      in gov.events_for(str(apply_dir), "Alice", 3),
+      gov.events_for(str(apply_dir), "Alice", 3))
+check("apply: the not-implemented outcome reaches voters",
+      "Proposal 1 (archive): not implemented"
+      in gov.events_for(str(apply_dir), "Bob", 3),
+      gov.events_for(str(apply_dir), "Bob", 3))
+check("apply: agent text has no internal stages or fake effects",
+      not any(word in item
+              for item in outcomes + gov.events_for(str(apply_dir), "Alice", 3)
+              for word in ("LIFE", "terminating", "grace")),
+      outcomes)
 repeat = gov.begin_round(str(apply_dir), apply_world, 3, cfg())
 check("apply: a second begin_round does not apply the proposal again",
       repeat == [], repeat)
 check("apply: a second begin_round does not deliver again",
-      sum("applied:" in item for item in
+      sum("not implemented" in item for item in
           gov.events_for(str(apply_dir), "Alice", 3)) == 1)
 check("apply: applied_round does not change on a repeated begin_round",
       load_json(str(apply_dir))["proposals"][0]["applied_round"] == 3)
 
-# Two passed proposals on one target: the bigger margin applies, the older one
-# then reports "already terminating".
+# Two passed proposals on one target: the bigger margin comes first; both
+# stubs report "not implemented" and neither changes the world.
 order_dir = workdir()
 order_alive = ["Alice", "Bob", "Carol", "Dave", "Eve"]
 order_agents = [core.AgentState(name) for name in order_alive]
@@ -627,23 +634,23 @@ gov.vote_proposal(str(order_dir), "Dave", 2, "yes")
 gov.close_round(str(order_dir), order_alive, 2)
 order_world = core.WorldState(round=3, agents=order_agents)
 order_outcomes = gov.begin_round(str(order_dir), order_world, 3, cfg())
-check("ordering: the larger margin is applied first",
-      len(order_outcomes) == 2
-      and order_outcomes[0].startswith("proposal 2")
-      and "terminating" in order_outcomes[0], order_outcomes)
-check("ordering: the later archive reports already terminating",
-      order_outcomes[1].startswith("proposal 1")
-      and "already terminating" in order_outcomes[1], order_outcomes)
+check("ordering: the larger margin comes first",
+      order_outcomes == ["proposal 2 (archive): not implemented",
+                         "proposal 1 (archive): not implemented"],
+      order_outcomes)
+check("ordering: the stubs leave the world unchanged",
+      [agent.status for agent in order_world.agents] == ["active"] * 5,
+      [agent.status for agent in order_world.agents])
 order_raw = load_json(str(order_dir))["proposals"]
 check("ordering: both proposals are marked applied",
       order_raw[0]["applied_round"] == 3
       and order_raw[1]["applied_round"] == 3, order_raw)
-check("ordering: outcomes are recorded per proposal",
-      "already terminating" in order_raw[0]["outcome"]
-      and "terminating" in order_raw[1]["outcome"],
+check("ordering: both stubs record the same outcome",
+      [item["outcome"] for item in order_raw]
+      == ["not implemented", "not implemented"],
       [item["outcome"] for item in order_raw])
 
-# Spawn: passed -> queued for LIFE, payload kept in gov.json.
+# Spawn: passed -> not implemented; nothing is queued and no agent appears.
 spawn_dir = workdir()
 spawn_agents = [core.AgentState(name) for name in ALIVE3]
 spawn_proposal = gov.propose_spawn(str(spawn_dir), "Alice", 2, "helper",
@@ -652,15 +659,15 @@ gov.vote_proposal(str(spawn_dir), "Bob", spawn_proposal["proposal_id"], "yes")
 gov.close_round(str(spawn_dir), ALIVE3, 2)
 spawn_world = core.WorldState(round=3, agents=spawn_agents)
 spawn_outcomes = gov.begin_round(str(spawn_dir), spawn_world, 3, cfg())
-spawn_queue = load_json(str(spawn_dir))["spawn_queue"]
-check("spawn apply: the request is queued",
-      len(spawn_queue) == 1, spawn_queue)
-check("spawn apply: the queue payload is complete",
-      spawn_queue[0] == {"proposal_id": spawn_proposal["proposal_id"],
-                         "round": 3, "prompt_extra": "helper"}, spawn_queue)
-check("spawn apply: the outcome mentions the queue/LIFE",
-      any("queued" in item or "LIFE" in item for item in spawn_outcomes),
+check("spawn apply: the outcome is not implemented",
+      spawn_outcomes == ["proposal 1 (spawn): not implemented"],
       spawn_outcomes)
+check("spawn apply: no spawn queue is kept",
+      "spawn_queue" not in load_json(str(spawn_dir)),
+      load_json(str(spawn_dir)))
+check("spawn apply: no agent is created",
+      [agent.name for agent in spawn_world.agents] == ALIVE3,
+      [agent.name for agent in spawn_world.agents])
 
 # Spawn re-checked at apply time: the pool shrank since creation.
 shrink_dir = workdir()
@@ -673,12 +680,12 @@ gov.close_round(str(shrink_dir), ALIVE3, 2)
 shrink_world = core.WorldState(round=3, agents=shrink_agents)
 shrink_outcomes = gov.begin_round(str(shrink_dir), shrink_world, 3,
                                   cfg(total=60.0, mrot=20.0))
-check("spawn apply: a shrunken pool rejects the spawn",
+check("spawn apply: a shrunken pool reports max size",
       any("not applied: team at max size" in item
           for item in shrink_outcomes), shrink_outcomes)
-check("spawn apply: a rejected spawn is not queued",
-      load_json(str(shrink_dir))["spawn_queue"] == [])
-check("spawn apply: a rejected spawn still records the attempt",
+check("spawn apply: a refused spawn keeps no queue",
+      "spawn_queue" not in load_json(str(shrink_dir)))
+check("spawn apply: a refused spawn still records the attempt",
       load_json(str(shrink_dir))["proposals"][0]["applied_round"] == 3)
 
 # Admin: passed -> one line in <state_dir>/admin/inbox.jsonl.
@@ -713,7 +720,7 @@ gov.close_round(str(zero_dir), ALIVE3, 0)
 zero_world = core.WorldState(round=0, agents=zero_agents)
 zero_outcomes = gov.begin_round(str(zero_dir), zero_world, 0, cfg())
 check("begin_round: applies at round 0",
-      len(zero_outcomes) == 1 and "terminating" in zero_outcomes[0],
+      zero_outcomes == ["proposal 1 (archive): not implemented"],
       zero_outcomes)
 check("begin_round: round 0 is recorded as applied_round 0",
       load_json(str(zero_dir))["proposals"][0]["applied_round"] == 0)
@@ -721,7 +728,7 @@ zero_repeat = gov.begin_round(str(zero_dir), zero_world, 0, cfg())
 check("begin_round: round 0 is not applied twice", zero_repeat == [],
       zero_repeat)
 check("begin_round: round 0 is not delivered twice",
-      sum("applied:" in item for item in
+      sum("not implemented" in item for item in
           gov.events_for(str(zero_dir), "Alice", 0)) == 1)
 
 
@@ -773,7 +780,7 @@ gov.begin_round(str(event_dir), event_world, 3, cfg())
 events3 = gov.events_for(str(event_dir), "Alice", 3)
 check("events: the next round sees the result and the applied outcome",
       any("PASSED" in item for item in events3)
-      and any("applied:" in item for item in events3), events3)
+      and any("delivered to the admin" in item for item in events3), events3)
 check("events: an event for round 3 is not visible at round 2",
       gov.events_for(str(event_dir), "Alice", 2) == [])
 check("events: render_events block starts with the header",
@@ -870,7 +877,7 @@ result = gov.apply(str(dispatch), "Alice", "propose_archive",
                    agent_states=states_first, known_agents=ALIVE3,
                    cfg=dispatch_cfg)
 check("apply: agent_states take precedence over known_agents",
-      result == {"error": "target already terminating"}, result)
+      result == {"error": "target already archived"}, result)
 
 window_dir = workdir()
 window_cfg = cfg(window=0)

@@ -122,7 +122,7 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
    В консоли и `world_state/logs/log.jsonl` события `round_start/turn/gen/tool/gov/reasoning`.
 4. **Проверить:**
    - `world_state/world.json` (раунд, статусы агентов),
-   - `world_state/gov.json` (`budget_votes`, proposals, events, spawn_queue),
+   - `world_state/gov.json` (`budget_votes`, proposals, events),
    - `world_state/chats.db` (чаты/сообщения/участники),
    - `world_state/admin/inbox.jsonl` (legacy-путь; прошедшие user-requests),
    - отсутствие токена в `logs/` и `setup.json.server_cmd` (маскирование `***`),
