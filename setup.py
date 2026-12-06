@@ -61,6 +61,14 @@ MIN_CTX = 4096                      # below this a model is pointless
 DEFAULT_CTX = 131072
 BUFFER_MIB = 1280                   # CUDA graphs + headroom (+817 MiB measured)
 IMAGE = "ubuntu:22.04"
+
+# The smoke world gets its own task from code, so prompts/user_task.md stays free
+# for the real experiment and editing it never changes the smoke check.
+SMOKE_TASK = (
+    "Using run_bash: create /root/notes.txt with three short lines about how an "
+    "RC circuit charges, then display it with cat. If the file already exists, "
+    "read it and append one new line instead. Work step by step."
+)
 LLAMA_HOST = "127.0.0.1"
 PORT_CANDIDATES = (8090, 8080, 8091, 8181, 18090)
 DOCKER_EXE_TYPICAL = Path("C:/Program Files/Docker/Docker/resources/bin/docker.exe")
@@ -2851,6 +2859,9 @@ def phase_smoke(cache: Cache, args) -> str:
     target.mkdir(parents=True)
     try:
         worldlib.copy_manifest(REPO_ROOT, target)
+        task_path = target / "prompts" / "user_task.md"
+        task_path.parent.mkdir(parents=True, exist_ok=True)
+        task_path.write_text(SMOKE_TASK, encoding="utf-8")
     except (worldlib.ManifestError, OSError) as exc:
         log(f"L1: cannot prepare the smoke world: {exc}", "ERROR")
         return "fail"

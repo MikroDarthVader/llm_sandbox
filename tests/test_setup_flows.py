@@ -356,6 +356,12 @@ with mock.patch.object(setup, "docker_exe", return_value="C:/Docker/docker.exe")
     status = setup.phase_smoke(smoke_cache, mock.Mock(check=False, smoke=True))
 check("smoke: --smoke under a fake docker reports a failure, not a crash",
       status == "fail", status)
+smoke_task = (setup.REPO_ROOT / "worlds" / "setup_smoke" / "prompts" /
+              "user_task.md")
+check("smoke: the task is SMOKE_TASK from setup.py, not prompts/user_task.md",
+      smoke_task.is_file()
+      and smoke_task.read_text(encoding="utf-8") == setup.SMOKE_TASK,
+      smoke_task)
 
 print()
 if failures:
