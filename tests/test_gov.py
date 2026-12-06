@@ -427,7 +427,8 @@ check("close_round: counts include the proposer auto-yes",
 
 
 # --------------------------------------------------------------------------- #
-# 6. Quorum and majority: quorum = ceil(N_non_proposer / 3), strict majority
+# 6. Quorum and majority: quorum = ceil(N_non_proposer / 3); the strict
+#    majority is yes_total > no_total and includes the proposer's auto-yes
 # --------------------------------------------------------------------------- #
 print("\n-- quorum and majority --")
 
@@ -473,12 +474,25 @@ check("quorum N=6: two non-proposer yes votes pass", read["status"] == "passed",
       read)
 
 four = ["Alice", "Bob", "Carol", "Dave"]
-read, _, _, _ = close_case(four, "Alice",
-                           [("Bob", "yes"), ("Carol", "no")])
-check("majority: a tie between non-proposers rejects", read["status"]
-      == "rejected", read)
-check("majority: tie counts still include the proposer auto-yes",
+read, summaries, _, _ = close_case(four, "Alice",
+                                   [("Bob", "yes"), ("Carol", "no")])
+check("majority: proposer auto-yes + one yes beats one no (yes=2, no=1)",
+      read["status"] == "passed", read)
+check("majority: the verdict agrees with the displayed counts",
       read["yes"] == 2 and read["no"] == 1, read)
+check("close_round: the summary repeats the verdict and the same counts",
+      len(summaries) == 1 and "PASSED (yes=2, no=1)" in summaries[0],
+      summaries)
+
+read, summaries, _, _ = close_case(four, "Alice",
+                                   [("Bob", "yes"),
+                                    ("Carol", "no"), ("Dave", "no")])
+check("majority: a 2-2 tie is rejected", read["status"] == "rejected", read)
+check("majority: a tie keeps matching counts",
+      read["yes"] == 2 and read["no"] == 2, read)
+check("close_round: a rejected summary carries REJECTED and the same counts",
+      len(summaries) == 1 and "REJECTED (yes=2, no=2)" in summaries[0],
+      summaries)
 
 read, _, _, _ = close_case(["Alice", "Bob"], "Alice", [("Bob", "yes")])
 check("quorum N=2: proposer + one yes passes", read["status"] == "passed",
@@ -511,13 +525,13 @@ yes_events = gov.events_for(str(deliver), "Bob", 5)
 no_events = gov.events_for(str(deliver), "Carol", 5)
 silent_events = gov.events_for(str(deliver), "Dave", 5)
 check("delivery: the proposer gets the result",
-      any("Your proposal" in item and "REJECTED" in item
+      any("Your proposal" in item and "PASSED" in item
           for item in proposer_events), proposer_events)
 check("delivery: a yes voter gets the result",
-      any("you voted yes" in item and "REJECTED" in item
+      any("you voted yes" in item and "PASSED" in item
           for item in yes_events), yes_events)
 check("delivery: a no voter gets the result",
-      any("you voted no" in item and "REJECTED" in item
+      any("you voted no" in item and "PASSED" in item
           for item in no_events), no_events)
 check("delivery: anonymous yes/no counts are included",
       all("yes=2, no=1" in item for item in
@@ -525,7 +539,7 @@ check("delivery: anonymous yes/no counts are included",
       (proposer_events, yes_events, no_events))
 check("delivery: who voted how is not revealed",
       all("Bob" not in item and "Carol" not in item
-          for item in proposer_events), proposer_events)
+          for item in proposer_events if "yes=" in item), proposer_events)
 check("delivery: non-voters get nothing", silent_events == [],
       silent_events)
 check("delivery: render_events starts with the header",
@@ -533,6 +547,23 @@ check("delivery: render_events starts with the header",
       .startswith("Events since your last turn:"))
 check("delivery: render_events is empty without events",
       gov.render_events(str(deliver), "Dave", 5) == "")
+
+# A rejected proposal delivers REJECTED with counts that match the verdict: the
+# proposer's auto-yes is the only yes; two non-proposers vote no.
+reject_dir = workdir()
+reject_agents = [core.AgentState(name) for name in deliver_alive]
+reject_proposal = gov.propose_to_admin(str(reject_dir), "Alice", 4, "no",
+                                       window=0)
+gov.vote_proposal(str(reject_dir), "Bob", reject_proposal["proposal_id"], "no")
+gov.vote_proposal(str(reject_dir), "Carol", reject_proposal["proposal_id"],
+                  "no")
+gov.close_round(str(reject_dir), deliver_alive, 4)
+reject_world = core.WorldState(round=5, agents=reject_agents)
+gov.begin_round(str(reject_dir), reject_world, 5, cfg())
+reject_events = gov.events_for(str(reject_dir), "Alice", 5)
+check("delivery: a rejected result carries REJECTED and matching counts",
+      any("REJECTED (yes=1, no=2)" in item for item in reject_events),
+      reject_events)
 
 
 # --------------------------------------------------------------------------- #

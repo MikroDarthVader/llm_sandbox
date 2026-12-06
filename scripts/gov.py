@@ -4,8 +4,8 @@ Two mechanisms live here:
   * budget voting - every agent may give its share of the distributable pool
     D = TOTAL - N*MROT to other agents; votes decide the NEXT round's budgets;
   * proposals - spawn / archive / to-admin, closed by quorum + strict majority
-    `PROPOSAL_WINDOW` rounds after creation and applied at the start of the
-    following round.
+    (the proposer's auto-yes counts in the majority) `PROPOSAL_WINDOW` rounds
+    after creation and applied at the start of the following round.
 
 Everything is wall-clock seconds and plain JSON under <state_dir>/gov.json; no
 container, no model, no network. Agent-visible contract: docs/design.md IV-VI.
@@ -394,21 +394,18 @@ def close_round(state_dir, alive_names, round_n) -> list[str]:
         participant_others = sum(
             1 for name in votes
             if name != proposer and name in non_proposer_alive)
-        yes_others = sum(1 for name, decision in votes.items()
-                         if name != proposer and name in non_proposer_alive
-                         and decision == "yes")
-        no_others = sum(1 for name, decision in votes.items()
-                        if name != proposer and name in non_proposer_alive
-                        and decision == "no")
-        passed = (True if not non_proposer_alive          # dictatorship of one
-                  else participant_others >= quorum and yes_others > no_others)
+        yes, no = _counts(proposal)
+        # The strict majority includes the proposer's auto-yes, so the verdict
+        # never contradicts the published counts. Quorum counts only other
+        # living agents; with none left, quorum 0 and the auto-yes pass alone
+        # (the documented dictatorship of one).
+        passed = participant_others >= quorum and yes > no
         proposal["status"] = "passed" if passed else "rejected"
         result = "PASSED" if passed else "REJECTED"
         recipients = {proposer, *votes.keys()}
         for recipient in recipients:
             _deliver(data, recipient, int(round_n) + 1,
                      _result_text(proposal, recipient, result))
-        yes, no = _counts(proposal)
         summaries.append(f"proposal {proposal['id']} ({proposal['type']}) "
                          f"closed: {result} (yes={yes}, no={no})")
         changed = True

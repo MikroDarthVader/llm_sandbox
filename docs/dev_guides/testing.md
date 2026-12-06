@@ -34,7 +34,7 @@
 | `tests/test_runtime.py` | `core`/`round`/`agents`/`llm`/`memory`/`tools`/`runner`/`context` + интеграция: реестр тулзов, чаты, голоса, бюджеты раунда, api-key заголовок, 401-подсказка, событие reasoning, worlds/lock |
 | `tests/test_worlds.py` | `scripts/worlds.py`, `deploy.py`, `run.py`: manifest, имена, атомарный деплой, cwd-only запуск, lock, машинный конфиг |
 | `tests/test_social.py` | контракт чатов: создание/список/чтение/отправка/поиск/выход, приватность, лимиты, уведомления |
-| `tests/test_gov.py` | бюджетные голоса (формулы), proposals: окно, кворум, большинство, применение, доставки |
+| `tests/test_gov.py` | бюджетные голоса (формулы), proposals: окно, кворум, большинство с авто-`yes`, применение, доставки |
 | `tests/test_compose.py` | статический аудит `docker-compose.yml`: `cap_drop ALL`, разрешённые `cap_add`, `no-new-privileges`, отсутствие escape-путей, bind-mount `world_state/fs` |
 
 Запуск из корня репозитория:

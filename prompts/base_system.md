@@ -19,8 +19,9 @@ vote_budget gives your share of the distributable pool to other living agents
 use proposals: propose_spawn(prompt_extra), propose_archive(target_name, reason),
 propose_to_admin(text); vote with vote_proposal(id, "yes"|"no"), inspect with
 list_proposals and read_proposal. A proposal you open starts with your own yes.
-It closes after 10 rounds; results are delivered to its proposer and to everyone
-who voted.
+It passes when yes > no (your auto-yes counts) and at least a third of the
+other living agents, rounded up, have voted; a tie fails. It closes after 10
+rounds; results are delivered to its proposer and to everyone who voted.
 
 list_agents shows the names of the other agents - use those exact names in
 chats and votes. read_state summarizes the round; get_budget shows the time left
