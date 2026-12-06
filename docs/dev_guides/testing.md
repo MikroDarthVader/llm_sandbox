@@ -18,7 +18,11 @@
   файловой системы; где нужно — фейковые часы/лог/агенты.
 - **Offline.** Сеть, Docker, GPU и llama-server в автотестах запрещены; HTTP и контейнеры
   заменяются фейками (`FakeHTTPConnection`, `mock.patch("llm.http.client.HTTPConnection")`).
-- **Зелёный перед коммитом.** Все наборы ниже должны завершаться кодом 0.
+  Исключение — `tests/test_setup.py`: он делает реальные локальные пробы (`nvidia-smi`,
+  `netsh`, Ollama-блоб), потому что проверяет сам детектор окружения. Это исключение, а не
+  норма для новых наборов.
+- **Зелёный перед коммитом.** Применимые наборы ниже должны завершаться кодом 0; если они не
+  запускались, это явно говорится в отчёте/коммите.
 
 ## 2. Наборы
 
@@ -67,8 +71,7 @@ finish("social checks")          # exit 1 при ошибках
 - `check(name, condition, detail="")` — печать и учёт проверки;
 - `finish(label="checks")` — итог и `SystemExit(1)` при падениях;
 - `workdir(name=None)` — свежий каталог под `.test_tmp_<pid>` внутри репозитория,
-  автоматически удаляется на выходе (atexit);
-- `quiet()` — подавить stdout/stderr для «шумного» кода;
+  автоматически удаляется на выходе (atexit);- `quiet()` — подавить stdout/stderr для «шумного» кода;
 - `chdir(path)` — временная смена cwd;
 - `FakeLog` — логгер, записывающий события (`round_start`, `turn_start`, `gov`, …);
 - `FakeAgent` — минимальный агент планировщика с часами/падением/sleep.
@@ -77,7 +80,8 @@ finish("social checks")          # exit 1 при ошибках
 получить DACL, запрещающий запись песочному процессу; тогда sqlite падает с `unable to
 open database file`. `testkit.workdir()` создаёт каталог через `Path.mkdir` внутри
 репозитория, что работает и изолируется `.gitignore`. Наборы `setup.py` используют
-`tests/.work/` — он тоже в `.gitignore`.
+`tests/.work/` — он тоже в `.gitignore`, но, в отличие от `testkit.workdir`, **не удаляется**
+после прогона; это известная гигиеническая задача, а не пример для новых наборов.
 
 ## 4. Как писать новый набор
 
@@ -101,8 +105,10 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
 1. **Стек:** `python setup.py` — фазы `python → docker → llama → model → port → context →
    server → smoke → report`. Установщик сам ставит Python/Docker/llama.cpp, скачивает модель,
    поднимает llama-server с `--api-key`. `--smoke` добавляет один реальный раунд в контейнере
-   и проверку изоляции: без токена из контейнера должен прийти **HTTP 401** (Docker Desktop
+   и диагностику изоляции: без токена из контейнера ожидается **HTTP 401** (Docker Desktop
    пробрасывает `host.docker.internal` на loopback хоста — без ключа агент обойдёт бюджет).
+   Если приходит 2xx, это предупреждение `ISOLATION`, а не автоматический провал: изоляция —
+   guardrail, не крепость (`working_notes.md` §4).
 2. **Мир:** `python deploy.py` → `worlds/world_NNN` (наименьший свободный номер), `python deploy.py <name>`
    или `--to <name|путь>`; настройки — `worlds/<name>/cfg.json`; admin-сообщение —
    `world_state/admin/broadcast.json` внутри мира. Источник снимка — текущий каталог, поэтому
@@ -119,7 +125,8 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
    - `world_state/admin/inbox.jsonl` (прошедшие admin-proposals),
    - отсутствие токена в `logs/` и `setup.json.server_cmd` (маскирование `***`),
    - изоляцию: `docker exec sbx-<мир> bash -c 'exec 3<>/dev/tcp/host.docker.internal/<port>; printf "GET /v1/models HTTP/1.0\r\n\r\n" >&3; head -1 <&3'`
-     → `401` (или HTTP-пробник из `setup.py:probe_container_llm`).
+     → `401` (или HTTP-пробник из `setup.py:probe_container_llm`); 2xx — увидеть
+     предупреждение `ISOLATION` и зафиксировать как дефект/решение, а не молча игнорировать.
 5. **SEC:** `docker inspect` — `CapDrop=["ALL"]`, ровно 9 add-back, `no-new-privileges`;
    `apt-get install -y curl` внутри контейнера проходит; `run_bash`-путь (`timeout -k 2`) работает.
 6. **Resume:** увеличить `cfg.rounds`, повторить `run.py` — `[resume] world.json found`:
@@ -129,12 +136,15 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
 
 Песочница DSH с режимом `workspace-write` запускает процессы с низкой целостностью:
 Docker-канал и запись в `.git` при этом запрещены. Живые шаги требуют полного доступа;
-обходить отказ нельзя — только эскалация или человек.
+обходить отказ нельзя — только эскалация или человек. Запрос на эскалацию — отдельный и
+минимальный: только команды, которым действительно нужны полные права
+([`../working_notes.md`](../working_notes.md) §2.7).
 
 ## 6. Что считается «проверенным»
 
-- Код готов к коммиту, когда **все офлайн-наборы** зелёные и `py_compile` проходит по
-  изменённым файлам.
+- Код готов к коммиту, когда применимые офлайн-наборы зелёные и `py_compile` проходит по
+  изменённым файлам. Если наборы не запускались (docs-only, среда без Docker/GPU), это
+  сказано явно; слово «зелёные» без прогона не используется.
 - Поведение, которое нельзя проверить офлайн (установки winget/CUDA, UAC, compose up, apt
   внутри контейнера, реальная модель), проверяется только живым протоколом; в `docs/state.md`
   это отмечается отдельно.
