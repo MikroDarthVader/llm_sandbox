@@ -5,8 +5,8 @@
 `--smoke` (один реальный раунд + проверка изоляции) и пайплайн «setup едет в мир и провижнит
 свой каталог» (§12). Этот документ — единственный источник правды про `setup.py`: фазы, CLI,
 схема `setup.json`, контракт вывода, проблемы, тесты, заморозка, известные дефекты.
-Рантайм мира — [state.md](state.md), замысел — [architecture.md](architecture.md), процесс —
-[working_notes.md](working_notes.md).
+Рантайм мира — [state.md](state.md), замысел — [architecture.md](architecture.md), правила
+мира — [world_rules.md](world_rules.md), процесс — [working_notes.md](working_notes.md).
 
 **Каталог мира:** `setup.py` провижнит каталог, в котором лежит: `setup.json`, `venv/`,
 `resources/` и `logs/` создаются рядом с ним (плюс `worlds/`, если нужен). Поэтому `setup.py`

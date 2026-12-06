@@ -84,6 +84,8 @@
   `round.py` под каждый этап.
 - Новый модуль — сразу в `manifest.json` (иначе не попадёт в мир) и в
   `docs/`; это часть определения готовности изменения.
+- Ответы тулзов по умолчанию — превью/счётчики; полный текст только по явному
+  `detail=full`/повторному запросу; контекст слабой модели не раздувать.
 
 ## 8. Entry points и setup.py
 
@@ -135,8 +137,8 @@
 - Ветка одна — `main`; ветки под фичу не плодим. Теги — по желанию, для эпох; обязательных нет.
 - Коммит: `[TAG] imperative summary` — например
   `[GOV] budget voting and proposals with apply phase`.
-  Теги: `CORE`, `LLM`, `TOOLS`, `MEMORY`, `STATE`, `SOCIAL`, `GOV`, `LIFE`,
-  `ADMIN`, `DEPLOY`, `SETUP`, `SEC`, `PROMPT`, `DOCS`.
+  Теги: `CORE`, `LLM`, `TOOLS`, `MEMORY`, `STATE`, `SOCIAL`, `GOV`, `LIFE`, `USER`,
+  `WORLD`, `DEPLOY`, `SETUP`, `SEC`, `PROMPT`, `DOCS`. `[ADMIN]` — legacy, не использовать.
 - Один коммит — одна логическая единица; тело (при необходимости) объясняет
   «почему», а не пересказывает diff.
 - Документация — часть коммита: меняешь поведение — обновляешь `state.md`/`setup.md`;

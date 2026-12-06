@@ -1,7 +1,7 @@
 # Архитектура llm_sandbox
 
 Документ для следующего контекста: как устроен код, какие паттерны приняты, где что лежит
-и как добавить новый этап (LIFE, ADMIN, PROMPT) без переписывания существующего.
+и как добавить новый этап (LIFE, USER, PROMPT) без переписывания существующего.
 
 Связанные документы: [`code_style.md`](code_style.md), [`testing.md`](testing.md).
 Остальное — в `docs/`: [`architecture.md`](../architecture.md) (замысел и целевая модель),
@@ -105,7 +105,7 @@ def close_phase(world, state_dir, cfg) -> list[str]
 - **Промпт.** `context.CONTEXT_MODULES = (gov, memory, social)` — порядок секций.
 - **Фазы раунда.** `round.run_round` вызывает `gov.apply_phase` до ходов и
   `gov.close_phase` после; сигнатура `(world, state_dir, cfg) -> list[str]` позволяет
-  добавлять LIFE/ADMIN-хуки, не меняя раунд.
+  добавлять LIFE/USER-хуки, не меняя раунд.
 
 Один источник правды для схем, имён и порядка; тесты проверяют реестр целиком
 (`tests/test_runtime.py`), а не каждый `if`.
@@ -125,8 +125,8 @@ def close_phase(world, state_dir, cfg) -> list[str]
 | `world_state/agents/<name>.json` | `memory.py` | `{memory[], next_id}` | нет |
 | `world_state/chats.db` | `social.py` | SQLite | нет |
 | `world_state/gov.json` | `gov.py` | голоса, proposals, deliveries, events, spawn_queue | нет |
-| `world_state/admin/inbox.jsonl` | `gov.py` (admin-proposal) | строки JSON | нет |
-| `world_state/admin/broadcast.json` | `runner.py`/admin | `{for_round, text}` | нет |
+| `world_state/admin/inbox.jsonl` | `gov.py` (request-to-user; legacy `admin`) | строки JSON | нет |
+| `world_state/admin/broadcast.json` | `runner.py` (legacy broadcast) | `{for_round, text}` | нет |
 | `world_state/fs/` | агенты (bind-mount `/root`) | произвольные файлы | нет |
 | `world_state/run.lock` | `run.py` | PID писателя | нет |
 
@@ -155,7 +155,7 @@ def close_phase(world, state_dir, cfg) -> list[str]
    в `agent.broadcast`.
 2. `round.run_round(world, agents, cfg, log, state_dir=world_state)`:
    - **apply** — `gov.apply_phase`: применяются прошедшие proposals (spawn → очередь,
-     archive → статус, admin → inbox), доставляются результаты прошлого раунда;
+     archive → статус, request-to-user → inbox), доставляются результаты прошлого раунда;
    - **budgets** — `gov.allocate` по голосам раунда `round-1`; без голосов — равный split;
    - **work** — детерминированный shuffle `Random(seed + round)`, у каждого агента свой
      `TurnClock(budget)` и `LLMAgent.take_turn`;
@@ -186,9 +186,9 @@ user   = "Your name: … Round N. Your budget: Xs." (+ broadcast) + task
 - **Агенты равны.** Никаких ролей в коде; различия только в истории/памяти.
 - **Ошибка — данные, не исключение.** `{"error": …}` для ожидаемых отказов; исключение
   агента изолируется раундом (`ended_by="error"`).
-- **Приватность и лимиты.** Агент видит только свои чаты; лимиты сейчас в символах:
-  сообщение ≤ 8000 (~2000 токенов), память ≤ 1600 (~400), чтение > 12000 (~3000) — fail-fast
-  «narrow it». Токенизатор — [план].
+- **Приватность и лимиты.** Агент видит только свои чаты; текущие лимиты в символах
+  (сообщение ≤ 8000, память ≤ 1600, чтение > 12000 — fail-fast) — legacy; нормативно только
+  контекст в токенах и лимит заметок (`world_rules.md` §2.5).
 - **Бюджет безопасен при вырожденном конфиге:** при `D ≤ 0` — равный split.
 - **Ключ LLM — снаружи контейнера, 401 — guardrail.** Сервер на `127.0.0.1` с `--api-key`;
   из контейнера без токена ожидается 401. Это защита бюджетной механики, а не крепость:
@@ -214,10 +214,10 @@ user   = "Your name: … Round N. Your budget: Xs." (+ broadcast) + task
 3. `manifest.json` += `scripts/life.py`; `prompts/base_system.md` — только интерфейс;
    `docs/state.md` и `docs/roadmap.md` — статус.
 
-### ADMIN (ответы админа)
-1. `scripts/admin.py`: `world_state/admin/inbox.jsonl`, доставка ответа proposer'у и
-   голосовавшим, пауза после раунда (`runner.pause` — точка расширения).
-2. Тулзы `list_admin_requests`/`answer_admin_request` — по протоколу.
+### USER (ответы пользователя)
+1. `scripts/user.py`: `world_state/admin/inbox.jsonl` (legacy-путь), доставка ответа proposer'у и
+   голосовавшим; пауза после раунда.
+2. Тулзы `list_user_requests`/`answer_user_request` — по протоколу.
 
 ### Новая тулза в существующей подсистеме
 1. `TOOL_NAMES` += имя; `TOOLS_SCHEMA` += схема; ветка в `apply`;
@@ -247,7 +247,7 @@ user   = "Your name: … Round N. Your budget: Xs." (+ broadcast) + task
 - **`setup.py` — один файл stdlib** (запускается до venv) и **заморожен** после этапа A;
   исключения 2026-12-04 — `--smoke` и пайплайн (установщик провижнит свой каталог и едет в мир).
   Общие правила миров вынесены в `scripts/worlds.py`.
-- **Один каталог `world_state/`** на мир: логи, агенты, чаты, gov, admin, fs, lock.
+- **Один каталог `world_state/`** на мир: логи, агенты, чаты, gov, legacy `admin/`, fs, lock.
   `run.py` запускает текущий каталог; корень репозитория — тоже валидный мир.
 - **SQLite для чатов, JSON для мелкого состояния.** Чаты — потенциальная база с поиском;
   бюджет/proposals малы и удобны одним JSON.

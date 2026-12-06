@@ -110,8 +110,8 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
    Если приходит 2xx, это предупреждение `ISOLATION`, а не автоматический провал: изоляция —
    guardrail, не крепость (`working_notes.md` §4).
 2. **Мир:** `python deploy.py` → `worlds/world_NNN` (наименьший свободный номер), `python deploy.py <name>`
-   или `--to <name|путь>`; настройки — `worlds/<name>/cfg.json`; admin-сообщение —
-   `world_state/admin/broadcast.json` внутри мира. Источник снимка — текущий каталог, поэтому
+   или `--to <name|путь>`; настройки — `worlds/<name>/cfg.json`; сообщение пользователя —
+   `world_state/admin/broadcast.json` (legacy-путь) внутри мира. Источник снимка — текущий каталог, поэтому
    снять копию можно и с уже развёрнутого мира.
 3. **Провижн и прогон:** `cd worlds/<name> && python setup.py` — копия настраивается под эту
    машину (ключ, порт, ctx); затем `python run.py` запускает **текущий каталог** (аргументов не
@@ -122,7 +122,7 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
    - `world_state/world.json` (раунд, статусы агентов),
    - `world_state/gov.json` (`budget_votes`, proposals, events, spawn_queue),
    - `world_state/chats.db` (чаты/сообщения/участники),
-   - `world_state/admin/inbox.jsonl` (прошедшие admin-proposals),
+   - `world_state/admin/inbox.jsonl` (legacy-путь; прошедшие user-requests),
    - отсутствие токена в `logs/` и `setup.json.server_cmd` (маскирование `***`),
    - изоляцию: `docker exec sbx-<мир> bash -c 'exec 3<>/dev/tcp/host.docker.internal/<port>; printf "GET /v1/models HTTP/1.0\r\n\r\n" >&3; head -1 <&3'`
      → `401` (или HTTP-пробник из `setup.py:probe_container_llm`); 2xx — увидеть
@@ -148,5 +148,5 @@ Docker-канал и запись в `.git` при этом запрещены. 
 - Поведение, которое нельзя проверить офлайн (установки winget/CUDA, UAC, compose up, apt
   внутри контейнера, реальная модель), проверяется только живым протоколом; в `docs/state.md`
   это отмечается отдельно.
-- Новый этап (LIFE/ADMIN/…) не считается готовым без: кода, офлайн-тестов на контракт,
+- Новый этап (LIFE/USER/…) не считается готовым без: кода, офлайн-тестов на контракт,
   обновлённого `manifest.json`, обновлённых `docs/` и зелёного прогона.
