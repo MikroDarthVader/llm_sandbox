@@ -449,9 +449,7 @@ memory/tools/runner/context/runlog; `worlds` — manifest/deploy/run/lock; `soci
 `compose` — соответствующие контракты. Точное число проверок не документируется: оно меняется.
 `test_setup.py` делает реальные локальные пробы (`nvidia-smi`, `netsh`, Ollama-блоб) — это
 исключение из «полностью офлайн», а не норма. Живой прогон с Docker/GPU/LLM — отдельный шаг
-(см. `working_notes.md` §2.3). При правке E1 (2026-12-06) прогнаны `test_gov`, `test_runtime`,
-`test_worlds`, `test_social`, `test_compose`; setup-наборы в песочнице DSH не стартуют из-за
-прав на `tests/.work` и `mkdtemp`-каталоги — это ограничение среды, а не кода.
+(см. `working_notes.md` §2.3). При правке E1 (2026-12-06) все восемь наборов прогнаны и зелёные.
 
 ## 9. Артефакты и раскладка
 
