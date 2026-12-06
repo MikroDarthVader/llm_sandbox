@@ -322,6 +322,45 @@ with mock.patch("llm.http.client.HTTPConnection", _UnauthorizedConnection):
 check("llm: a 401 explains the api-key isolation", "api-key" in unauthorized,
       unauthorized)
 
+
+class _StalledResponse:
+    status = 200
+
+    def __init__(self):
+        self.reads = 0
+
+    def readline(self):
+        self.reads += 1
+        raise socket.timeout("timed out")
+
+
+class _StalledConnection(_FakeConnection):
+    instances = []
+
+    def __init__(self, host, port, timeout=None):
+        super().__init__(host, port, timeout)
+        _StalledConnection.instances.append(self)
+
+    def getresponse(self):
+        self.response = _StalledResponse()
+        return self.response
+
+
+stall_clock = core.TurnClock(5.0)
+with mock.patch("llm.http.client.HTTPConnection", _StalledConnection):
+    stalled_text, stalled_stats = llm.LLMClient("127.0.0.1", 8090).chat(
+        [{"role": "user", "content": "hi"}], stall_clock)
+stall_conn = _StalledConnection.instances[-1]
+read_timeouts = [call.args[0] for call in stall_conn.sock.settimeout.call_args_list]
+check("llm: a read timeout is the turn expiring, not a retry",
+      stalled_stats["aborted"] is True and stall_conn.response.reads == 1,
+      (stalled_stats, stall_conn.response.reads))
+check("llm: stream reads are bounded by the turn remainder, not 1 s",
+      read_timeouts and all(3.0 < value <= 5.0 for value in read_timeouts),
+      read_timeouts)
+check("llm: an aborted stream returns the text gathered so far",
+      stalled_text == "", stalled_text)
+
 # --- empty round does not divide by zero --------------------------------
 report = round_mod.run_round(core.WorldState(round=1), [],
                              {"budget": {"total_pool_s": 10}}, FakeLog(),

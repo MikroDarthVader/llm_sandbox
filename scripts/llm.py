@@ -72,9 +72,11 @@ class LLMClient:
         text: list[str] = []
         reason: list[str] = []
         calls: list[dict] = []
-        # The handshake must respect the turn budget too, not only the stream.
-        timeout = max(0.05, clock.clamp(10.0))
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        # Handshake and stream are bounded only by the turn budget: there is no
+        # separate per-read cap. A socket timeout therefore means the turn clock
+        # expired, not that the server is slow; the caller does not retry it.
+        conn = http.client.HTTPConnection(self.host, self.port,
+                                          timeout=max(0.05, clock.remaining()))
         try:
             conn.request("POST", "/v1/chat/completions",
                          body=json.dumps(body), headers=headers)
@@ -91,11 +93,13 @@ class LLMClient:
                 if left <= 0:
                     stats["aborted"] = True
                     break
-                conn.sock.settimeout(min(1.0, left))
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(0.05, left))
                 try:
                     line = response.readline()
                 except socket.timeout:
-                    continue                      # re-check the clock
+                    stats["aborted"] = True
+                    break
                 if not line:
                     break
                 line = line.decode("utf-8", "replace").strip()
@@ -137,7 +141,7 @@ class LLMClient:
                     call["function"]["arguments"] += function.get("arguments") or ""
                     if function.get("name") or function.get("arguments"):
                         stats["tokens"] += 1
-        except (ConnectionError, http.client.HTTPException, socket.timeout) as exc:
+        except (ConnectionError, http.client.HTTPException, OSError) as exc:
             raise RuntimeError(f"llama-server connection failed: {exc}") from exc
         finally:
             conn.close()

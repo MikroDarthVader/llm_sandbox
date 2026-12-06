@@ -11,7 +11,7 @@ GPU, ключ) живут в `setup.json` и здесь не дублируют�
 | Работает | Не работает / ограничено |
 |---|---|
 | Раунды: apply → work → close, бюджеты из голосов прошлого раунда, fallback `pool/N` ([round.py:71-95](../scripts/round.py#L71-L95), [gov.py:217-229](../scripts/gov.py#L217-L229)) | LIFE: пул имён, grace-раунды, реальный архив/спавн, трекинг ссылок |
-| LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry, `--api-key` ([llm.py:46-150](../scripts/llm.py#L46-L150), [agents.py:27-130](../scripts/agents.py#L27-L130)) | USER: ответ пользователя; сейчас только inbox и broadcast |
+| LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry, `--api-key` ([llm.py:46-154](../scripts/llm.py#L46-L154), [agents.py:27-130](../scripts/agents.py#L27-L130)) | USER: ответ пользователя; сейчас только inbox и broadcast |
 | 21 тулза: `run_bash`, memory×3, чаты×6, GOV×8, state×3 ([tools.py:24-40](../scripts/tools.py#L24-L40)) | PROMPT: целевая конституция и genesis; текущий промпт содержит дефекты (§7) |
 | Память агента на хосте, 1600 символов, атомарная запись ([memory.py](../scripts/memory.py)) | Токенизатор: лимиты в символах, не в токенах |
 | SOCIAL: чаты в SQLite, приватность, лимиты, unread-уведомления ([social.py](../scripts/social.py)) | Per-round safety timeout; учёт изменений среды |
@@ -90,18 +90,20 @@ llm_sandbox/
 
 ### 3.2 LLM-клиент
 
-`LLMClient.chat` ([llm.py:46-150](../scripts/llm.py#L46-L150)) — stdlib `http.client`, без
+`LLMClient.chat` ([llm.py:46-154](../scripts/llm.py#L46-L154)) — stdlib `http.client`, без
 pip-зависимостей. Запрос: `POST /v1/chat/completions`, `stream: true`, `cache_prompt: true`,
 `chat_template_kwargs.enable_thinking: false`, сэмплинг из `cfg.llm.*`, `tools` из реестра.
 Стриминг: построчное чтение, разбор только строк `data:`; `tool_calls` собираются по `index`,
 id при отсутствии синтезируется.
 
 Счётчики: `tokens` — инкремент на content/tool-call чанк, `reasoning` — отдельно; `ttft_s` —
-время до первого куска. Пауза по таймеру: сокет закрывается, llama-server отменяет задачу при
-дисконнекте; на `socket.timeout` цикл продолжается и перепроверяет часы. `finish_reason ==
-"length"` фиксируется, но не интерпретируется; 200 с не-SSE телом даёт пустое завершение.
-Сетевые ошибки оборачиваются в `RuntimeError`; `LLMAgent` делает один повтор (две попытки,
-пауза ≤2 s), затем ход завершается ошибкой ([agents.py:45-65](../scripts/agents.py#L45-L65)).
+время до первого куска. Пауза по таймеру: каждое чтение ограничено остатком бюджета хода,
+отдельного per-read потолка нет; `socket.timeout` означает исчерпание хода — стрим
+завершается как `aborted`, сокет закрывается, llama-server отменяет задачу при дисконнекте,
+повтора нет (E3, найдено живым smoke 2026-12-07). `finish_reason == "length"` фиксируется, но
+не интерпретируется; 200 с не-SSE телом даёт пустое завершение. Сетевые ошибки оборачиваются
+в `RuntimeError`; `LLMAgent` делает один повтор (две попытки, пауза ≤2 s), затем ход
+завершается ошибкой ([agents.py:45-65](../scripts/agents.py#L45-L65)).
 
 ### 3.3 Тулзы
 
