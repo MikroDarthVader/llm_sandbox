@@ -1,6 +1,6 @@
 # Как устроено сейчас
 
-**Снимок: 2026-12-06, рантайм-коммит `5be6377`.** Документ описывает только текущий код;
+**Снимок: 2026-12-06, рантайм-коммит `c087f7a`.** Документ описывает только текущий код;
 если он расходится с кодом — это дефект документа. Целевой дизайн — [architecture.md](architecture.md),
 правила мира — [world_rules.md](world_rules.md), установка — [setup.md](setup.md), план —
 [roadmap.md](roadmap.md), процесс и замечания пользователя — [working_notes.md](working_notes.md). Машинные факты (модель, порт, контекст,
@@ -409,7 +409,7 @@ Prefill деградирует с длиной контекста: `R(n) = 1 / (
 | D2 | P0 | Archive только меняет статус: grace нет, `terminating` продолжает ходить; spawn только в очередь, хотя целевое — проверка при apply без очереди | [gov.py:464-496](../scripts/gov.py#L464-L496), [round.py:50-68](../scripts/round.py#L50-L68), [core.py:69-70](../scripts/core.py#L69-L70) |
 | D3 | P0 | Промпт противоречит механике: «everything else forgotten» при сохраняющихся файлах/чатах; «10 rounds» хардкодом; `list_agents` включает себя; нет фактов «интернет/root/один пользователь», нет «это не чат» и семантики хода, нет фиксированного блока задачи, `preview`/`_meta` не описаны один раз; рекламируются канал к пользователю/spawn без эффекта; задача — микротест `notes.txt`, а не реальная (U-006) | [base_system.md:3-25](../prompts/base_system.md#L3-L25), [user_task.md](../prompts/user_task.md) |
 | D4 | P0 | В агентский текст попадает внутренний этап `LIFE` («spawn approved… arrives with LIFE») | [gov.py:475](../scripts/gov.py#L475) |
-| D5 | P1 | `run.py` не отличает открытый сервер от keyed, если ключ в кеше есть: 200 с ключом → мир запускается | [run.py:100-103](../run.py#L100-L103) |
+| D5 | P1 | `run.py` не отличает открытый сервер от keyed, если ключ в кеше есть: 200 с ключом → мир запускается. Решение: keyless-проба + предупреждение `[env]`, не отказ (E4) | [run.py:100-103](../run.py#L100-L103) |
 | D6 | P1 | `setup.py` при сборке без `--api-key` только предупреждает; `wrong-key`/`unknown` — предупреждение и `ok`; `--smoke` при 2xx из контейнера только предупреждает. `open` при обычном прогоне перезапускается с ключом, но при `--check`/`--no-start` — `fail` | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
 | D7 | P1 | `_meta.remaining_budget_s` считается до вызова инструмента; bash режет команду 30 s, хотя нормативно отдельного лимита нет — только остаток бюджета (E3) | [tools.py:53](../scripts/tools.py#L53), [tools.py:88-89](../scripts/tools.py#L88-L89) |
 | D8 | P1 | Resume после Ctrl+C откатывает только номер раунда; голоса, proposals и файлы в контейнере остаются | [runner.py:346-361](../scripts/runner.py#L346-L361), [gov.py:174-201](../scripts/gov.py#L174-L201) |
@@ -422,6 +422,7 @@ Prefill деградирует с длиной контекста: `R(n) = 1 / (
 | D15 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
 | D16 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
 | D17 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
+| D18 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
 
 Ограничения, принятые сознательно: нет токенизатора (лимиты в символах); нет per-round safety
 timeout 900 s; нет учёта изменений среды; промпты — не целевая конституция; агенты заданы

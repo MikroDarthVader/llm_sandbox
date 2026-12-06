@@ -100,7 +100,9 @@ open database file`. `testkit.workdir()` создаёт каталог чере�
 ## 5. Живой протокол (ручной, Docker + LLM)
 
 Автотесты не поднимают контейнер и модель; живой прогон — отдельный шаг, его делает человек
-или агент с полным доступом.
+или агент с полным доступом. Если Docker/LLM нет, полный раунд можно прогнать на фейках:
+`tests/test_runtime.py` собирает `FakeAgent`/`FakeLog`; отдельного CLI-режима «фейковый мир»
+пока нет.
 
 1. **Стек:** `python setup.py` — фазы `python → docker → llama → model → port → context →
    server → smoke → report`. Установщик сам ставит Python/Docker/llama.cpp, скачивает модель,
