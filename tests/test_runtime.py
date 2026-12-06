@@ -150,6 +150,71 @@ check("tool: non-object arguments are rejected",
       res.get("error") == "tool arguments must be an object", res)
 res = tools.execute_tool("unknown", {}, clock, "no-container", 1)
 check("tool: unknown tool is rejected", "unknown tool" in res.get("error", ""), res)
+
+
+class SteppingClock:
+    """Turn clock stub whose remaining time drops when a tool runs."""
+
+    def __init__(self, remaining_s=10.0):
+        self._remaining = float(remaining_s)
+        self._elapsed = 0.0
+
+    def remaining(self):
+        return max(0.0, self._remaining)
+
+    def elapsed(self):
+        return self._elapsed
+
+    def spend(self, seconds):
+        self._remaining -= seconds
+        self._elapsed += seconds
+
+
+class SpenderSubsystem:
+    """Fake host subsystem that spends part of the turn budget."""
+
+    TOOL_NAMES = ("fake_spender",)
+    TOOLS_SCHEMA = []
+
+    @staticmethod
+    def apply(state_dir, agent, op, args, *, round_n=0, known_agents=None,
+              agent_states=None, cfg=None, clock=None):
+        clock.spend(2.5)
+        return {"ok": True}
+
+
+meta_clock = SteppingClock(10.0)
+with mock.patch.object(tools, "SUBSYSTEMS",
+                       tools.SUBSYSTEMS + (SpenderSubsystem,)):
+    spent = tools.execute_tool("fake_spender", {}, meta_clock, "", 7)
+check("tool meta: is read after the call, not before it",
+      spent.get("ok") is True
+      and spent["_meta"].get("remaining_budget_s") == 7.5
+      and spent["_meta"].get("elapsed_s") == 2.5,
+      spent.get("_meta"))
+check("tool meta: carries the round number",
+      spent["_meta"].get("round") == 7, spent["_meta"])
+
+bash_clock = SteppingClock(100.0)
+captured = {}
+
+
+def fake_bash_run(command, **kwargs):
+    captured["command"] = command
+    captured["timeout"] = kwargs.get("timeout")
+    return mock.Mock(stdout="ok", stderr="", returncode=0)
+
+
+with mock.patch.object(tools.subprocess, "run", side_effect=fake_bash_run):
+    bash_result = tools.execute_tool("run_bash", {"command": "echo hi"},
+                                     bash_clock, "c", 2)
+check("run_bash: the inner timeout is the turn remainder, not 30 s",
+      captured.get("command", [])[-5:-2] == ["2", "100.00", "bash"]
+      and captured.get("timeout") == 105.0, captured)
+check("run_bash: a successful call still carries the post-call meta",
+      bash_result.get("output") == "ok"
+      and bash_result["_meta"].get("remaining_budget_s") == 100.0,
+      bash_result)
 names = {schema["function"]["name"] for schema in tools.TOOLS_SCHEMA}
 check("registry: schema names and TOOL_NAMES agree", names == tools.TOOL_NAMES,
       sorted(names ^ tools.TOOL_NAMES))

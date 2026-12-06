@@ -50,7 +50,7 @@ proposal `admin`, этап `[ADMIN]`); в агентских текстах — 
 |---|---|---|
 | Планировщик раундов | **[сейчас]** apply → work → close + save | `scripts/round.py:run_round` (фазы, порядок, таймеры, ходы), `scripts/runner.py:main` (цикл, сохранение, пауза) |
 | LLM-клиент | **[сейчас]** потоковый клиент, обрыв по таймеру, tool calls, один retry | `scripts/llm.py:LLMClient`, `scripts/agents.py:LLMAgent` |
-| `run_bash` | **[сейчас]** | `scripts/tools.py:_run_bash`: `docker exec`, объединённый вывод, кап 8000 символов; текущий код режет команду 30 s — legacy, нормативно только остаток хода |
+| `run_bash` | **[сейчас]** | `scripts/tools.py:_run_bash`: `docker exec`, объединённый вывод, кап 8000 символов; единственный лимит — остаток бюджета хода |
 | Память | **[сейчас]** пул заметок и 3 write-метода; лимит в токенах — **[план]** | `scripts/memory.py`; сейчас 1600 символов (`CHAR_LIMIT`) |
 | Персистентность мира | **[сейчас]** | `world_state/world.json` атомарно, resume; журнал `world_state/logs/log.jsonl`; память, gov, чаты, broadcast и bind-mount `world_state/fs` |
 | deploy / run | **[сейчас]** две команды | `deploy.py:main` (снимок по `manifest.json`), `run.py:main` (контейнер и раннер) |
@@ -173,9 +173,9 @@ Fail-fast на чтениях: если `read_chat` или `search_messages` в�
 
 [сейчас] образ, bind mount, `docker exec`, усечение и таймаут работают; жёсткий кап 8000
 символов вместо токенизатора; харденинг контейнера (`cap_drop ALL`, 9 add-back,
-`no-new-privileges`) — **[сейчас]** (`docker-compose.yml`). Текущий код режет одну команду 30 s;
-нормативно отдельного лимита нет — только остаток бюджета хода (`world_rules.md` §2.4),
-снять в E3. Это ограничение времени, а не токенов.
+`no-new-privileges`) — **[сейчас]** (`docker-compose.yml`). Лимит одной команды — остаток
+бюджета хода (`world_rules.md` §2.4), отдельного потолка нет (E3). Это ограничение времени,
+а не токенов.
 
 **Граница доступа.** Контейнер — граница: в него не попадают docker-сокет, хостовые файлы вне
 `world_state/fs` и env хоста; ключ llama-server остаётся снаружи. Внешние ресурсы, найденные
@@ -255,7 +255,7 @@ legacy broadcast всем агентам (`scripts/runner.py:load_broadcast`); �
 **Фактические отличия от целевых сигнатур** (чтобы не обещать лишнего):
 
 - `run_bash` возвращает `{output, exit_code, truncated_chars?, note?, _meta}`: stdout и stderr
-  объединены, кап — 8000 символов; потолок 30 s — legacy-дефект, нормативно только остаток хода;
+  объединены, кап — 8000 символов; время команды ограничено только остатком бюджета хода (E3);
   отдельных `stdout`/`stderr`/`truncated`/`timed_out` нет.
 - Память возвращает `{ok, usage_pct, _meta}` или `{error, _meta}`; id — целые; лимит 1600
   символов (`CHAR_LIMIT`), не токенов.
@@ -270,9 +270,9 @@ legacy broadcast всем агентам (`scripts/runner.py:load_broadcast`); �
   тексты не обещают эффекта.
 - `read_state.unread_chats` — словарь `{chat_id: count}`, а не одно число; `list_agents`
   включает самого агента.
-- `_meta` — `{elapsed_s, remaining_budget_s, round}` и считается **до** вызова инструмента,
-  поэтому `remaining_budget_s` — остаток на старте, а не после (`state.md` §7, D5).
-  `remaining_context_tokens` — **[план]**: нужен токенизатор.
+- `_meta` — `{elapsed_s, remaining_budget_s, round}` и снимается **после** выполнения
+  инструмента (E3), поэтому `remaining_budget_s` — фактический остаток на момент следующей
+  генерации. `remaining_context_tokens` — **[план]**: нужен токенизатор.
 - Целевые `Returns`/`Errors` показаны в черновике конституции (Приложение A); они проект, а не
   обещание.
 

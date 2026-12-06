@@ -2941,6 +2941,9 @@ def phase_report(cache: Cache, args) -> str:
     emit("\n  what the environment looks like")
     emit("  " + "component".ljust(width) + "state".ljust(14) + "value")
     server_pid = cache.get("server_pid")
+    smoke_status = _PHASE_STATUS.get("smoke")
+    smoke_value = ("compose only" if smoke_status == "ok"
+                   else "L1: round + isolation" if smoke_status == "fixed" else "")
     values = {
         "python": ("system python (venv unusable)" if cache.get("venv_unusable")
                    else "venv" if cache.get("venv") else (cache.get("python") or "")),
@@ -2953,7 +2956,7 @@ def phase_report(cache: Cache, args) -> str:
         "context": str(cache.get("ctx") or ""),
         "server": (f"pid {server_pid}" + ("" if server_up else " (not responding)")
                    if server_pid else ""),
-        "smoke": "compose only" if _PHASE_STATUS.get("smoke") in ("ok", "fixed") else "",
+        "smoke": smoke_value,
     }
     for name, status in rows:
         emit(f"  {name.ljust(width)}{status.ljust(14)}{values.get(name, '')}")

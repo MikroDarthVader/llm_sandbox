@@ -5,7 +5,9 @@ flags, server reuse, failure paths and phase order.
 
     python tests/test_setup_flows.py
 """
+import contextlib
 import importlib.util
+import io
 import os
 import sys
 from pathlib import Path
@@ -362,6 +364,36 @@ check("smoke: the task is SMOKE_TASK from setup.py, not prompts/user_task.md",
       smoke_task.is_file()
       and smoke_task.read_text(encoding="utf-8") == setup.SMOKE_TASK,
       smoke_task)
+
+# --- report: the smoke line reflects the level actually run --------------
+def report_text(smoke_status, smoke_level=None):
+    cache = fresh_cache()
+    if smoke_level is not None:
+        cache.set("smoke_level", smoke_level)
+    setup._PHASE_STATUS.clear()
+    setup._PHASE_STATUS.update(
+        {name: "ok" for name in setup.PHASE_ORDER if name != "report"})
+    setup._PHASE_STATUS["smoke"] = smoke_status
+    setup._WARNINGS.clear()
+    logs = workdir() / "logs"
+    logs.mkdir()
+    out = io.StringIO()
+    with mock.patch.object(setup, "LOGS_DIR", logs), \
+            mock.patch.object(setup, "gpu_free_mib", return_value=0), \
+            mock.patch.object(setup, "gpu_total_mib", return_value=0), \
+            contextlib.redirect_stdout(out):
+        _status = setup.phase_report(cache, mock.Mock())
+    return (logs / "report.txt").read_text(encoding="utf-8")
+
+
+l0_report = report_text("ok")
+check("report: L0 names the compose-only smoke",
+      "compose only" in l0_report, l0_report)
+l1_report = report_text("fixed", "L1")
+check("report: L1 does not claim compose only",
+      "compose only" not in l1_report, l1_report)
+check("report: L1 names the round and the isolation check",
+      "L1: round + isolation" in l1_report, l1_report)
 
 print()
 if failures:

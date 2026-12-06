@@ -33,7 +33,7 @@ report` ([setup.py:2981-2982](../setup.py#L2981-L2982)). Итог: окруже�
 | `context` | если сервер с нашей моделью уже работает — берёт `n_ctx` из `/props`; иначе считает диапазон KV из метаданных GGUF и свободной VRAM, предлагает дефолт, спрашивает число | ничего | `ctx` (обновляет `vram_free_mib`) |
 | `server` | переиспользует сервер с той же моделью; иначе собирает команду из флагов, найденных в `--help`, запускает отсоединённый процесс и ждёт `/health` до 180 с, логирует фактический `n_ctx` из `/props` | запускает процесс `llama-server`; пишет `logs/llama-server.log` | `server_pid`, `server_started_at`, `server_cmd`, `api_key`, `api_auth`, `api_auth_unverified` |
 | `smoke` | по умолчанию L0: `docker compose -f docker-compose.yml config -q` с именем `sbx-smoke`. С `--smoke` — L1: копирует манифест в `worlds/setup_smoke`, пишет туда `SMOKE_TASK` из `setup.py` вместо `prompts/user_task.md`, запускает один раунд через `run.py`, проверяет события `gen`/`tool`, пробует `401` из контейнера, гасит compose | создаёт/удаляет `worlds/setup_smoke`, контейнер; пишет его `world_state/` | `smoke_level`, `smoke_at` |
-| `report` | печатает таблицу «component / state / value» словами, VRAM, URL/PID сервера и команду остановки, блок `next`, число предупреждений | пишет `logs/report.txt` | — |
+| `report` | печатает таблицу «component / state / value» словами, VRAM, URL/PID сервера и команду остановки, блок `next`, число предупреждений; строка `smoke` — `compose only` для L0 или `L1: round + isolation` после реального раунда | пишет `logs/report.txt` | — |
 
 `args` используется в `phase_smoke` (`args.smoke`, `args.check`); в `phase_report` — нет.
 L1-прогон не заменяет L0: compose-валидация выполняется всегда.
@@ -217,8 +217,8 @@ L0-часть; при `--smoke` фактически выполняется ещ
 **Итоговый отчёт** (`phase_report`): таблица `component | state | value` (слова-статусы), блок
 VRAM, URL/PID сервера и команда остановки, блок `next:` с `python deploy.py <name>` и
 `cd <world> && python run.py`, число предупреждений. `logs/report.txt` пишется всегда, включая
-`--check`. Строка smoke сейчас показывает `compose only` и после реального L1-прогона — это
-известный дефект (§11); строка server показывает `pid N` лишь пока сервер отвечает на
+`--check`. Строка smoke показывает `compose only` после L0 и `L1: round + isolation` после
+реального L1-прогона (E3); строка server показывает `pid N` лишь пока сервер отвечает на
 `/health` (иначе `pid N (not responding)`).
 
 ## 7. Внешние ресурсы
@@ -404,7 +404,6 @@ python tests\test_setup_scenarios.py
 
 | Область | Дефект | Где |
 |---|---|---|
-| Smoke | после реального L1-прогона отчёт всё равно печатает `compose only` | [setup.py:2945](../setup.py#L2945) |
 | Smoke | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` (`pool=20`, `mrot=20`) | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
 | Изоляция | сборка без `--api-key` — предупреждение; `wrong-key`/`unknown` — предупреждение и `ok`; `open` перезапускается с ключом, но при `--check`/`--no-start` — `fail`; 2xx из контейнера — предупреждение, не остановка | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
 | Ключ | при `--port`/некоторых `loading`-ветках отвергнутый ключ не восстанавливается, `phase_server` возвращает `ok` | [setup.py:2723-2737](../setup.py#L2723-L2737) |
@@ -440,7 +439,9 @@ python tests\test_setup_scenarios.py
 запускал установщик повторно.
 **Исключение 2026-12-06.** Smoke-задача живёт в `SMOKE_TASK` в `setup.py` и перезаписывает
 `prompts/user_task.md` только в `worlds/setup_smoke`; мастер-файл `prompts/user_task.md`
-принадлежит эксперименту и на smoke не влияет.
+принадлежит эксперименту и на smoke не влияет. Второе исключение того же дня (E3): строка
+`smoke` в `phase_report` различает L0 (`compose only`) и L1 (`L1: round + isolation`) по статусу
+фазы; логика фаз не менялась.
 Остальные изменения установщика по-прежнему требуют отдельного решения и обновления этого
 документа.
 
