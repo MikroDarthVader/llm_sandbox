@@ -24,6 +24,13 @@ class Agent(Protocol):
     def take_turn(self, clock: TurnClock, round_n: int, log) -> TurnResult: ...
 
 
+# A weak model sometimes ends a continuation with EOS only: zero content tokens.
+# The turn is not over, so nudge it once with an explicit user instruction; the
+# live probe (2026-12-07) recovered all such replies into text answers.
+EMPTY_FINAL_NUDGE = ("You ended your turn without an answer. Give a short "
+                     "final text now.")
+
+
 class LLMAgent:
     """Tool loop: generate -> execute tool calls -> append results -> repeat."""
 
@@ -81,6 +88,7 @@ class LLMAgent:
                    messages[1]["content"])
         actions = 0
         tokens = 0
+        nudged = False
 
         while True:
             if clock.remaining() <= 0.05:
@@ -114,6 +122,13 @@ class LLMAgent:
                                      "content": json.dumps(result,
                                                            ensure_ascii=False)})
                 continue                    # next generation, append-only
+
+            if not text.strip() and not nudged:
+                nudged = True
+                log.warn(f"{self.name}: empty final response; asking for a text "
+                         "answer")
+                messages.append({"role": "user", "content": EMPTY_FINAL_NUDGE})
+                continue
 
             return TurnResult(self.name, clock.budget_s, clock.elapsed(),
                               "done", actions, note=f"{tokens} tok")

@@ -42,9 +42,13 @@ def build_system_prompt(base: str, state_dir, agent: str, round_n: int,
 
 def build_user_message(agent: str, round_n: int, budget_s: float, task: str,
                        broadcast: str = "") -> str:
-    """The volatile part of the prompt: identity, round, budget, task."""
+    """The volatile part of the prompt: identity, round, budget, task.
+
+    The closing line is the initiator: it tells a weak model that this is an
+    instruction to act now, not a finished document to read.
+    """
     message = (f"Your name: {agent}. Round {round_n}. "
                f"Your budget: {budget_s:.1f}s.")
     if broadcast:
         message += f"\nMessage from the user: {broadcast}"
-    return message + f"\nTask: {task}"
+    return message + f"\nTask: {task}\nYour turn begins now."

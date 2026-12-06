@@ -268,6 +268,8 @@ check("context: memory snapshot is in the system prompt",
       "remember the plan" in system)
 check("context: user message carries budget and broadcast",
       "120.0" in user and "be kind" in user, user)
+check("context: the user message ends with the turn initiator",
+      user.endswith("Your turn begins now."), user)
 
 # --- llm helpers and token plumbing -------------------------------------
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -421,6 +423,7 @@ class EchoLog:
     def __init__(self):
         self.prompts = []
         self.gens = []
+        self.warnings = []
 
     def prompt(self, name, round_n, budget, sections, user):
         self.prompts.append((name, round_n, budget, list(sections), user))
@@ -429,7 +432,8 @@ class EchoLog:
     def generation(self, name, stats):
         self.gens.append(dict(stats))
     def tool(self, *a, **k): pass
-    def warn(self, *a, **k): pass
+    def warn(self, text):
+        self.warnings.append(text)
 
 
 turn_dir = workdir("agent")
@@ -456,9 +460,11 @@ class ToolThenTextClient:
 
     def __init__(self):
         self.calls = 0
+        self.requests = []
 
     def chat(self, messages, clock, **kwargs):
         self.calls += 1
+        self.requests.append([dict(message) for message in messages])
         if self.calls == 1:
             return "", {"tokens": 3, "reasoning": 0, "aborted": False,
                         "ttft_s": 0.01, "finish": "tool_calls",
@@ -484,6 +490,55 @@ check("agent: tool-call and final generations are logged separately",
       and len(loop_log.gens[0]["tool_calls"]) == 1
       and loop_log.gens[1]["tool_calls"] == [],
       loop_log.gens)
+check("agent: the first request ends with the turn initiator",
+      loop_client.requests[0][-1]["role"] == "user"
+      and "Your turn begins now." in loop_client.requests[0][-1]["content"],
+      loop_client.requests[0][-1])
+check("agent: the continuation request keeps the native tool history",
+      len(loop_client.requests[1]) == 4
+      and [message["role"] for message in loop_client.requests[1]]
+      == ["system", "user", "assistant", "tool"]
+      and loop_client.requests[1][2]["tool_calls"][0]["id"] == "call_1",
+      loop_client.requests[1])
+
+class EmptyThenTextClient:
+    """First reply is EOS-only; after the nudge the model gives a text answer."""
+
+    def __init__(self):
+        self.calls = 0
+        self.requests = []
+
+    def chat(self, messages, clock, **kwargs):
+        self.calls += 1
+        self.requests.append([dict(message) for message in messages])
+        if self.calls == 1:
+            return "", {"tokens": 0, "reasoning": 0, "aborted": False,
+                        "ttft_s": None, "finish": "stop", "tool_calls": []}
+        return "final answer", {"tokens": 2, "reasoning": 0, "aborted": False,
+                                "ttft_s": 0.01, "finish": "stop",
+                                "tool_calls": []}
+
+
+empty_dir = workdir("agent-empty")
+empty_client = EmptyThenTextClient()
+empty_agent = agents.LLMAgent(core.AgentState("Alice"), empty_client,
+                              {"llm": {"max_tokens": 10}}, "system", "task", "",
+                              state_dir=str(empty_dir), agent_names=["Alice"])
+empty_log = EchoLog()
+empty_result = empty_agent.take_turn(core.TurnClock(5.0), 1, empty_log)
+check("agent: an empty final reply is nudged into a text answer",
+      empty_result.ended_by == "done" and empty_client.calls == 2
+      and empty_result.note == "2 tok", empty_result)
+check("agent: the nudge is a user instruction and is warned about",
+      empty_client.requests[1][-1] == {"role": "user",
+                                       "content": agents.EMPTY_FINAL_NUDGE}
+      and len(empty_log.warnings) == 1
+      and "empty final" in empty_log.warnings[0],
+      (empty_client.requests[1][-1], empty_log.warnings))
+check("agent: both the empty and the recovered generations are logged",
+      len(empty_log.gens) == 2
+      and empty_log.gens[0]["tokens"] == 0
+      and empty_log.gens[1]["tokens"] == 2, empty_log.gens)
 
 # --- worlds: deploy naming, cwd-only run, one writer --------------------
 repo = workdir("repo")
