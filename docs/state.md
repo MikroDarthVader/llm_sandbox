@@ -16,7 +16,7 @@ GPU, ключ) живут в `setup.json` и здесь не дублируют�
 | Память агента на хосте, 1600 символов, атомарная запись ([memory.py](../scripts/memory.py)) | Токенизатор: лимиты в символах, не в токенах |
 | SOCIAL: чаты в SQLite, приватность, лимиты, unread-уведомления ([social.py](../scripts/social.py)) | Per-round safety timeout; учёт изменений среды |
 | GOV: `vote_budget`/`get_budget_votes`, proposals spawn/archive/request-to-user, кворум, доставки ([gov.py](../scripts/gov.py)) | spawn/archive не применяются: apply сообщает `not implemented` (§7) |
-| SEC: `cap_drop: ALL` + 9 add-back, `no-new-privileges`, ключ LLM вне контейнера ([docker-compose.yml](../docker-compose.yml)) | Изоляция — guardrail, не крепость: сборка без `--api-key` даёт предупреждение; `wrong-key`/`unknown` могут не чиниться, `run.py` может принять открытый сервер (§7) |
+| SEC: `cap_drop: ALL` + 9 add-back, `no-new-privileges`, ключ LLM вне контейнера ([docker-compose.yml](../docker-compose.yml)) | Изоляция — guardrail, не крепость: сборка без `--api-key` даёт предупреждение; `wrong-key`/`unknown` могут не чиниться; `run.py` делает keyless-пробу и предупреждает об открытом сервере, но не отказывается (E4, §3.8) |
 | Персистентность мира: `world_state/world.json` + resume; lock на мир; preflight llama-server ([runner.py](../scripts/runner.py), [run.py](../run.py)) | Полный аудит прогонов: артефакты не сохраняются в репозитории (§9) |
 | deploy → `worlds/<имя>`, `run.py` запускает текущий каталог ([deploy.py](../deploy.py), [run.py](../run.py)) | Манифест не валидирует пути; вложенный `worlds/` при деплое из мира; коллизия имён контейнеров |
 
@@ -236,12 +236,14 @@ legacy-канал: решение 2026-12-06 — автоматический br
 
 `run.py` запускает **только текущий каталог**; принимает только `cfg.json`, `scripts/runner.py`
 и `docker-compose.yml` ([worlds.py:24](../scripts/worlds.py#L24)). Машинный конфиг берётся из
-`setup.json` рядом с `run.py`; перед `docker compose up` — чекап `api_status`
-(`GET /v1/models` с ключом), который различает «нет setup.json», «нет порта», «сервер
-недоступен», «ключ отвергнут» и «сервер принимает запросы без ключа». При проблеме печатает
+`setup.json` рядом с `run.py`; перед `docker compose up` — чекап `environment_problem`
+(`api_status`: `GET /v1/models` с ключом), который различает «нет setup.json», «нет порта»,
+«сервер недоступен», «ключ отвергнут» и прочие HTTP-ошибки. При проблеме печатает
 `[env] …` и один раз запускает `setup.py` в этом каталоге (коды 0/2 — успех, 1/130 — стоп;
-`LLM_SANDBOX_NO_SETUP=1` подавляет). Если сервер открыт, но ключ в кеше есть, `run.py` этого
-не видит и запускает мир (§7).
+`LLM_SANDBOX_NO_SETUP=1` подавляет). После чекапа — отдельная keyless-проба
+`environment_warning` (E4): 200 без токена значит открытый сервер, который не отличить от
+keyed-сервера запросом с ключом; это предупреждение `[env]` (агент может обойти бюджет хода),
+и мир запускается — guardrail, не отказ.
 
 На время прогона — `world_state/run.lock` (`O_CREAT|O_EXCL`), второй `run.py` отказывается;
 lock берётся **после** провижна, поэтому два одновременных запуска могут оба сходить в setup.
@@ -279,7 +281,7 @@ gov — циан, reasoning — фиолетовый. Документ допи�
 `finish`, `calls` (сколько tool calls запрошено) и `empty` (ответ без текста и без tool calls,
 например модель сразу выдала EOS после tool result). Поэтому в журнале виден каждый шаг хода,
 а не только финальный ответ. Прежняя особенность остаётся только для ошибок LLM: недочитанный
-буфер генерации не очищается и может протечь в следующий `gen` (§7, D9).
+буфер генерации не очищается и может протечь в следующий `gen` (§7, D8).
 
 ## 4. Конфигурация
 
@@ -488,18 +490,17 @@ MROT 20 s: без голосов каждому ходу 100 s). Это тест
 |---|---|---|---|
 | D1 | P0 | LIFE не реализован: spawn/archive голосуются, но `begin_round` применяет их как `not implemented` — агент не создаётся, статусы не меняются; агентский текст не обещает эффекта | [gov.py:463-489](../scripts/gov.py#L463-L489), [round.py:50-68](../scripts/round.py#L50-L68), [core.py:69-70](../scripts/core.py#L69-L70) |
 | D2 | P0 | Промпт противоречит механике: «everything else forgotten» при сохраняющихся файлах/чатах; «10 rounds» хардкодом; `list_agents` включает себя; нет фактов «интернет/root/один пользователь», нет «это не чат» и семантики хода, нет фиксированного блока задачи, `preview`/`_meta` не описаны один раз; рекламируется канал к пользователю без ответа; задача — микротест `notes.txt`, а не реальная (U-006) | [base_system.md:3-30](../prompts/base_system.md#L3-L30), [user_task.md](../prompts/user_task.md) |
-| D3 | P1 | `run.py` не отличает открытый сервер от keyed, если ключ в кеше есть: 200 с ключом → мир запускается. Решение: keyless-проба + предупреждение `[env]`, не отказ (E4) | [run.py:100-103](../run.py#L100-L103) |
-| D4 | P1 | `setup.py` при сборке без `--api-key` только предупреждает; `wrong-key`/`unknown` — предупреждение и `ok`; `--smoke` при 2xx из контейнера только предупреждает. `open` при обычном прогоне перезапускается с ключом, но при `--check`/`--no-start` — `fail` | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
-| D5 | P1 | Resume после Ctrl+C откатывает только номер раунда; голоса, proposals и файлы в контейнере остаются | [runner.py:346-361](../scripts/runner.py#L346-L361), [gov.py:176-203](../scripts/gov.py#L176-L203) |
-| D6 | P1 | Манифест не валидирует пути: абсолютная запись/`..` может вывести копирование за цель; деплой из мира создаёт вложенный `worlds/`; имя контейнера = basename | [worlds.py:103-121](../scripts/worlds.py#L103-L121), [run.py:157](../run.py#L157) |
-| D7 | P1 | Lock берётся после `ensure_environment`: два `run.py` могут оба запустить `setup.py` | [run.py:147-155](../run.py#L147-L155) |
-| D8 | P2 | Синтаксически валидный, но schema-битый `agents/<name>.json` может уронить ход; битый JSON — уже нет | [memory.py:56-69](../scripts/memory.py#L56-L69) |
-| D9 | P2 | Буфер генерации не очищается при ошибке LLM и может протечь в следующий `gen` | [runner.py:121-139](../scripts/runner.py#L121-L139), [agents.py:85-122](../scripts/agents.py#L85-L122) |
-| D10 | P2 | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
-| D11 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
-| D12 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
-| D13 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
-| D14 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
+| D3 | P1 | `setup.py` при сборке без `--api-key` только предупреждает; `wrong-key`/`unknown` — предупреждение и `ok`; `--smoke` при 2xx из контейнера только предупреждает. `open` при обычном прогоне перезапускается с ключом, но при `--check`/`--no-start` — `fail` | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
+| D4 | P1 | Resume после Ctrl+C откатывает только номер раунда; голоса, proposals и файлы в контейнере остаются | [runner.py:346-361](../scripts/runner.py#L346-L361), [gov.py:176-203](../scripts/gov.py#L176-L203) |
+| D5 | P1 | Манифест не валидирует пути: абсолютная запись/`..` может вывести копирование за цель; деплой из мира создаёт вложенный `worlds/`; имя контейнера = basename | [worlds.py:103-121](../scripts/worlds.py#L103-L121), [run.py:157](../run.py#L157) |
+| D6 | P1 | Lock берётся после `ensure_environment`: два `run.py` могут оба запустить `setup.py` | [run.py:147-155](../run.py#L147-L155) |
+| D7 | P2 | Синтаксически валидный, но schema-битый `agents/<name>.json` может уронить ход; битый JSON — уже нет | [memory.py:56-69](../scripts/memory.py#L56-L69) |
+| D8 | P2 | Буфер генерации не очищается при ошибке LLM и может протечь в следующий `gen` | [runner.py:121-139](../scripts/runner.py#L121-L139), [agents.py:85-122](../scripts/agents.py#L85-L122) |
+| D9 | P2 | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
+| D10 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
+| D11 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
+| D12 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
+| D13 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
 
 Ограничения, принятые сознательно: нет токенизатора (лимиты в символах); нет per-round safety
 timeout 900 s; нет учёта изменений среды; промпты — не целевая конституция; агенты заданы
@@ -528,7 +529,9 @@ memory/tools/runner/context/runlog; `worlds` — manifest/deploy/run/lock; `soci
 `compose` — соответствующие контракты. Точное число проверок не документируется: оно меняется.
 `test_setup.py` делает реальные локальные пробы (`nvidia-smi`, `netsh`, Ollama-блоб) — это
 исключение из «полностью офлайн», а не норма. Живой прогон с Docker/GPU/LLM — отдельный шаг
-(см. `working_notes.md` §2.3). При правках E1–E3 (2026-12-06) все восемь наборов прогнаны и зелёные.
+(см. `working_notes.md` §2.3). При правках E1–E3 (2026-12-06) и после E4 (2026-12-07) все восемь
+наборов прогнаны и зелёные; после E4 живой прогон не повторялся — менялся только host-чекап
+`run.py`.
 
 ## 9. Артефакты и раскладка
 

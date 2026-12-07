@@ -6,9 +6,11 @@ cwd-only run contract, the one-writer lock and machine config precedence.
     python tests/test_worlds.py
 """
 import importlib.util
+import io
 import json
 import os
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -247,6 +249,11 @@ def probe(machine, port, key, status):
         return worlds_run.environment_problem(machine, port, key)
 
 
+def keyless(machine, port, status):
+    with mock.patch.object(worlds_run, "api_status", return_value=status):
+        return worlds_run.environment_warning(machine, port)
+
+
 check("env: a missing setup.json asks for provisioning",
       "setup.json" in probe({}, 8090, "", 200))
 check("env: a cache without a port is a problem",
@@ -255,27 +262,47 @@ check("env: a dead server is named",
       "not reachable" in probe({"port": 8090}, 8090, "k", 0))
 check("env: a rejected key is named",
       "api key" in probe({"port": 8090, "api_key": "k"}, 8090, "k", 401))
-check("env: an open server is reported as an isolation hole",
-      "token" in probe({"port": 8090}, 8090, "", 200))
 check("env: other HTTP failures are named",
       "HTTP 500" in probe({"port": 8090, "api_key": "k"}, 8090, "k", 500))
 check("env: a keyed server with the right key is ready",
       probe({"port": 8090, "api_key": "k"}, 8090, "k", 200) == "")
+check("env: the keyless probe names an open server",
+      "token" in keyless({"port": 8090, "api_key": "k"}, 8090, 200))
+check("env: a keyed server has no keyless warning",
+      keyless({"port": 8090, "api_key": "k"}, 8090, 401) == "")
+check("env: no cache and no port are not keyless-probed",
+      keyless({}, 8090, 200) == "" and keyless({"port": 0}, 0, 200) == "")
 
 env_world = workdir("env-world")
 (env_world / "setup.py").write_text("# installer\n", encoding="utf-8")
 cfg_min = {"llm": {"port": 8090}}
 ready = {"port": 8090, "api_key": "k"}
+open_out = io.StringIO()
 with mock.patch.object(worlds_run, "machine_config", return_value=ready), \
-        mock.patch.object(worlds_run, "api_status", return_value=200):
+        mock.patch.object(worlds_run, "api_status", return_value=200), \
+        mock.patch.object(worlds_run.subprocess, "run") as setup_run, \
+        redirect_stdout(open_out):
     machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
 check("env: a provisioned world starts without setup",
-      (port, key) == (8090, "k"), (port, key))
+      (port, key) == (8090, "k") and setup_run.call_count == 0,
+      (port, key, setup_run.call_count))
+check("env: an open server is an [env] warning, not a refusal (E4)",
+      "[env]" in open_out.getvalue() and "token" in open_out.getvalue(),
+      open_out.getvalue())
+
+keyed_out = io.StringIO()
+with mock.patch.object(worlds_run, "machine_config", return_value=ready), \
+        mock.patch.object(worlds_run, "api_status", side_effect=[200, 401]), \
+        redirect_stdout(keyed_out):
+    machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
+check("env: a keyed server launches quietly, without a keyless warning",
+      (port, key) == (8090, "k") and "[env]" not in keyed_out.getvalue(),
+      keyed_out.getvalue())
 
 provisioned = {"port": 8090, "api_key": "fresh"}
 with mock.patch.object(worlds_run, "machine_config",
                        side_effect=[{"port": 8090}, provisioned]), \
-        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200]), \
+        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200, 401]), \
         mock.patch.object(worlds_run.subprocess, "run",
                           return_value=mock.Mock(returncode=0)) as setup_run, quiet():
     machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)
@@ -298,7 +325,7 @@ check("env: a failing setup.py stops the launch", failed_setup)
 
 with mock.patch.object(worlds_run, "machine_config",
                        side_effect=[{"port": 8090}, provisioned]), \
-        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200]), \
+        mock.patch.object(worlds_run, "api_status", side_effect=[401, 200, 401]), \
         mock.patch.object(worlds_run.subprocess, "run",
                           return_value=mock.Mock(returncode=2)), quiet():
     machine, port, key = worlds_run.ensure_environment(env_world, cfg_min)

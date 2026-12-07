@@ -13,6 +13,10 @@ anything starts, run.py checks that the cache is not stale: the server must
 answer an authenticated /v1/models request. When it does not, run.py warns and
 runs setup.py in this directory once, so a world deployed to another machine
 provisions itself instead of failing mid-round.
+
+A separate keyless probe reports an open server: a 200 without a token is a
+guardrail gap (an agent could bypass its turn budget), so it is printed as an
+`[env]` warning and the run continues. It is never a reason to refuse (E4).
 """
 import json
 import os
@@ -97,9 +101,22 @@ def environment_problem(machine: dict, port: int, api_key: str) -> str:
                 "(the world predates key generation, or the key was rotated)")
     if status != 200:
         return f"llama-server answered HTTP {status} on /v1/models"
-    if not api_key:
-        return ("llama-server accepts requests without a token: an agent could "
-                "bypass its turn budget")
+    return ""
+
+
+def environment_warning(machine: dict, port: int) -> str:
+    """A non-blocking guardrail note: does llama-server answer without a token?
+
+    The keyed probe above cannot tell an open server from a keyed one: when the
+    cache carries a token, an open server still answers 200. The keyless request
+    is therefore a separate probe, and its 200 is a warning, not a problem - an
+    open server lets an agent bypass the turn budget, but the run continues.
+    """
+    if not machine or not port:
+        return ""
+    if api_status("127.0.0.1", port, "") == 200:
+        return ("llama-server accepts requests without a token: an agent can "
+                "bypass its turn budget (guardrail off; continuing anyway)")
     return ""
 
 
@@ -109,28 +126,30 @@ def ensure_environment(target: Path, cfg: dict) -> tuple[dict, int, str]:
     port = resolve_port(machine, cfg)
     api_key = str(machine.get("api_key") or "")
     problem = environment_problem(machine, port, api_key)
-    if not problem:
-        return machine, port, api_key
-    print(f"[env] {problem}")
-    setup = target / "setup.py"
-    if not setup.is_file():
-        sys.exit("error: this world has no setup.py - deploy a fresh world from a "
-                 "directory that has the installer")
-    if os.environ.get("LLM_SANDBOX_NO_SETUP"):
-        sys.exit(f"error: {problem} (setup.py suppressed by LLM_SANDBOX_NO_SETUP)")
-    print("[env] running setup.py to provision this world ...", flush=True)
-    result = subprocess.run([sys.executable, str(setup)], cwd=target)
-    # setup.py contract: 0 = ready, 2 = ready with warnings, 1 = failed, 130 = interrupted.
-    if result.returncode not in (0, 2):
-        sys.exit(f"error: setup.py failed (exit {result.returncode})")
-    if result.returncode == 2:
-        print("[env] setup.py finished with warnings (exit 2); continuing")
-    machine = machine_config(target)
-    port = resolve_port(machine, cfg)
-    api_key = str(machine.get("api_key") or "")
-    problem = environment_problem(machine, port, api_key)
     if problem:
-        sys.exit(f"error: this world is still not provisioned: {problem}")
+        print(f"[env] {problem}")
+        setup = target / "setup.py"
+        if not setup.is_file():
+            sys.exit("error: this world has no setup.py - deploy a fresh world from a "
+                     "directory that has the installer")
+        if os.environ.get("LLM_SANDBOX_NO_SETUP"):
+            sys.exit(f"error: {problem} (setup.py suppressed by LLM_SANDBOX_NO_SETUP)")
+        print("[env] running setup.py to provision this world ...", flush=True)
+        result = subprocess.run([sys.executable, str(setup)], cwd=target)
+        # setup.py contract: 0 = ready, 2 = ready with warnings, 1 = failed, 130 = interrupted.
+        if result.returncode not in (0, 2):
+            sys.exit(f"error: setup.py failed (exit {result.returncode})")
+        if result.returncode == 2:
+            print("[env] setup.py finished with warnings (exit 2); continuing")
+        machine = machine_config(target)
+        port = resolve_port(machine, cfg)
+        api_key = str(machine.get("api_key") or "")
+        problem = environment_problem(machine, port, api_key)
+        if problem:
+            sys.exit(f"error: this world is still not provisioned: {problem}")
+    warning = environment_warning(machine, port)
+    if warning:
+        print(f"[env] {warning}")
     return machine, port, api_key
 
 
