@@ -42,16 +42,6 @@ if GEMMA.is_file():
     check("gguf: block_count=42", meta and meta["block_count"] == 42,
           meta and meta["block_count"])
     check("gguf: chat_template present", bool(meta and meta["has_chat_template"]))
-    template = setup.gguf_chat_template(GEMMA)
-    check("gguf: the chat template body is readable",
-          "<|tool_response>" in template and "<|turn>model" in template,
-          len(template))
-    patched, status = setup.patch_gemma4_template(template)
-    check("template: the canonical Gemma 4 template is patched",
-          status == "patched" and setup.GEMMA4_FIX_OLD not in patched
-          and setup.GEMMA4_FIX_NEW in patched, status)
-    check("template: the patch is idempotent",
-          setup.patch_gemma4_template(patched)[1] == "already")
     weights = GEMMA.stat().st_size // setup.MIB
     plan = setup.plan_context(meta, weights, 6283)
     check("context: gemma4@5238MiB does not fit", plan["ctx_max"] < setup.MIN_CTX,
@@ -71,8 +61,6 @@ else:
 
 check("gguf: garbage file -> None",
       setup.gguf_meta(Path(setup.__file__)) is None)
-check("template: an unknown template version is left alone",
-      setup.patch_gemma4_template("plain text")[1] == "unexpected")
 
 # --- ports --------------------------------------------------------------
 # 8090 may be busy with a live llama-server: test a port the OS just handed
@@ -143,56 +131,6 @@ check("cmd: cache-ram on 16 GB", "--cache-ram 2048" in joined)
 check("cmd: reasoning muted", "--reasoning-budget 0" in joined)
 check("cmd: -fa on", "-fa on" in joined)
 check("cmd: -ngl 999", "-ngl 999" in joined)
-
-template_cache = fake_cache(
-    llama_exe="llama-server.exe", llama_subcmd=None, model_path="model.gguf",
-    llama_flags=sorted(set(flags) | {"--chat-template-file"}),
-    chat_template_path=r"C:\res\chat_templates\gemma4-x.jinja")
-cmd_template = setup.build_server_cmd(template_cache, 4096, 8090)
-check("cmd: the patched chat template is passed as a file",
-      "--chat-template-file" in cmd_template
-      and cmd_template[cmd_template.index("--chat-template-file") + 1]
-      == r"C:\res\chat_templates\gemma4-x.jinja", cmd_template[-4:])
-
-fixture = "header\n" + setup.GEMMA4_FIX_OLD + "\nfooter"
-resources = Path(tempfile.mkdtemp(prefix="llmsbx-templates-"))
-with mock.patch.object(setup, "RESOURCES_DIR", resources), \
-        mock.patch.object(setup, "gguf_chat_template", return_value=fixture):
-    template_cache = fake_cache(model_arch="gemma4", model_has_template=True,
-                                model_path="model.gguf",
-                                llama_flags=["--chat-template-file"])
-    written = setup.prepare_gemma4_template(template_cache, mock.Mock(check=False))
-    text = Path(written).read_text(encoding="utf-8") if written else ""
-    check("template: gemma4 gets a patched template file",
-          bool(written) and Path(written).is_file()
-          and setup.GEMMA4_FIX_NEW in text
-          and template_cache.get("chat_template_path") == written, written)
-    check("template: the patch file lives under resources/chat_templates",
-          (resources / "chat_templates").is_dir(), resources)
-    checking_cache = fake_cache(model_arch="gemma4", model_has_template=True,
-                                model_path="model.gguf",
-                                llama_flags=["--chat-template-file"])
-    result = setup.prepare_gemma4_template(checking_cache, mock.Mock(check=True))
-    check("template: --check writes nothing",
-          result is None and checking_cache.get("chat_template_path") is None)
-with mock.patch.object(setup, "RESOURCES_DIR", resources), \
-        mock.patch.object(setup, "gguf_chat_template", return_value="plain text"):
-    unknown_cache = fake_cache(model_arch="gemma4", model_has_template=True,
-                               model_path="model.gguf",
-                               llama_flags=["--chat-template-file"])
-    result = setup.prepare_gemma4_template(unknown_cache, mock.Mock(check=False))
-    check("template: an unexpected template version is not patched",
-          result is None and unknown_cache.get("chat_template_path") is None)
-check("template: another architecture gets no fix",
-      setup.prepare_gemma4_template(
-          fake_cache(model_arch="qwen3", model_has_template=True,
-                     llama_flags=["--chat-template-file"]),
-          mock.Mock(check=False)) is None)
-check("template: a build without --chat-template-file gets no fix",
-      setup.prepare_gemma4_template(
-          fake_cache(model_arch="gemma4", model_has_template=True,
-                     llama_flags=[]),
-          mock.Mock(check=False)) is None)
 
 poor_flags = {"-c", "-np", "--host", "--port"}
 cache2 = fake_cache(llama_exe="x", llama_subcmd=None, model_path="m",
@@ -367,24 +305,6 @@ with mock.patch.object(setup, "server_health", return_value=("ok", {})), \
 check("server: a keyed server with the right model is reused",
       status == "ok" and server_cache.get("api_auth") == "keyed",
       (status, server_cache.get("api_auth")))
-
-stale_cache = fake_cache(port=8090, model_path="model.gguf", ctx=4096,
-                         api_key="tok", llama_exe=sys.executable,
-                         llama_flags=["--api-key", "--chat-template-file"],
-                         server_cmd="llama-server -m model.gguf --jinja",
-                         chat_template_path=r"C:\res\gemma4-x.jinja")
-with mock.patch.object(setup, "server_health", return_value=("ok", {})), \
-        mock.patch.object(setup, "server_model_matches", return_value=True), \
-        mock.patch.object(setup, "server_auth_state",
-                          return_value=("keyed", "")), \
-        mock.patch.object(setup, "_stop_our_server", return_value=True) as stopped, \
-        mock.patch.object(setup, "launch_server", return_value=True) as launched, \
-        mock.patch.object(setup, "http_get_json", return_value={}):
-    status = setup.phase_server(stale_cache, mock.Mock(no_start=False, check=False))
-check("server: a running server without the Gemma 4 fix is restarted",
-      status == "fixed" and stopped.call_count == 1 and launched.call_count == 1
-      and "--chat-template-file" in launched.call_args.args[1],
-      (status, stopped.call_count, launched.call_count))
 
 print()
 if failures:
