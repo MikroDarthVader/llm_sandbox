@@ -805,6 +805,107 @@ def gguf_file_ok(path: Path) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# GEMMA 4 CHAT-TEMPLATE FIX (model-specific, approved 2026-12-07)
+#
+# The canonical Gemma 4 template from the GGUF opens no model turn after a tool
+# response when thinking is disabled: generation continues right behind
+# <tool_response|> and the server emits a single EOS token. This block extracts
+# the template, patches exactly that branch and hands the result to llama-server
+# via --chat-template-file. It is deliberately self-contained: the generic
+# install path never enters it, another architecture is never patched, and an
+# unknown template version is left alone with a warning.
+# --------------------------------------------------------------------------- #
+GEMMA4_ARCH = "gemma4"
+GEMMA4_FIX_OLD = (
+    "{%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}\n"
+    "        {{- '<|channel>thought\\n' -}}")
+GEMMA4_FIX_NEW = (
+    "{%- elif ns.prev_message_type == 'tool_response' -%}\n"
+    "        {%- if enable_thinking -%}\n"
+    "            {{- '<|channel>thought\\n' -}}\n"
+    "        {%- else -%}\n"
+    "            {{- '<|turn>model\\n' -}}\n"
+    "        {%- endif -%}")
+
+
+def gguf_chat_template(path) -> str:
+    """The tokenizer.chat_template body from a GGUF file, or "" (fix-local reader)."""
+    try:
+        with Path(path).open("rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return ""
+            struct.unpack("<I", fh.read(4))              # version
+            struct.unpack("<Q", fh.read(8))              # tensor count
+            n_kv = struct.unpack("<Q", fh.read(8))[0]
+            for _ in range(min(n_kv, 4096)):
+                key = _gguf_str(fh)
+                vtype = struct.unpack("<I", fh.read(4))[0]
+                if key == "tokenizer.chat_template" and vtype == STR:
+                    return _gguf_str(fh)
+                _gguf_skip(fh, vtype)
+    except (OSError, ValueError, struct.error):
+        return ""
+    return ""
+
+
+def patch_gemma4_template(template: str) -> tuple[str, str]:
+    """(patched template, status): patched | already | unexpected.
+
+    The patch is anchored to one exact branch of the known canonical template;
+    a missing or repeated anchor means a different version and is not touched.
+    """
+    if GEMMA4_FIX_NEW in template:
+        return template, "already"
+    if template.count(GEMMA4_FIX_OLD) != 1:
+        return template, "unexpected"
+    return template.replace(GEMMA4_FIX_OLD, GEMMA4_FIX_NEW, 1), "patched"
+
+
+def prepare_gemma4_template(cache: "Cache", args=None) -> str | None:
+    """Write the patched Gemma 4 template and return its path, or None.
+
+    Only the gemma4 architecture with a known template gets here; every skip is
+    a warning and leaves the server without the flag (the empty-final nudge
+    still covers a stray EOS). --check reports and writes nothing.
+    """
+    if cache.get("model_arch") != GEMMA4_ARCH or not cache.get("model_has_template"):
+        return None
+    flags = set(cache.get("llama_flags") or [])
+    if "--chat-template-file" not in flags:
+        warn("Gemma 4 tool-loop fix: this llama.cpp build has no "
+             "--chat-template-file - the fix is off")
+        return None
+    template = gguf_chat_template(cache.get("model_path") or "")
+    if not template:
+        warn("Gemma 4 tool-loop fix: tokenizer.chat_template is not readable "
+             "- the fix is off")
+        return None
+    canonical = hashlib.sha256(template.encode("utf-8")).hexdigest()
+    patched, status = patch_gemma4_template(template)
+    if status == "already":
+        log(f"chat template: the Gemma 4 tool-loop fix is already upstream "
+            f"({canonical[:12]}); no patch file needed")
+        return None
+    if status == "unexpected":
+        warn(f"Gemma 4 chat template {canonical[:12]} is not the known canonical "
+             "one - the tool-loop fix is off (an empty final stays covered by "
+             "the nudge)")
+        return None
+    target = RESOURCES_DIR / "chat_templates" / f"gemma4-{canonical[:12]}.jinja"
+    if args is not None and getattr(args, "check", False):
+        log(f"chat template: would write {target} (--check)")
+        return None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(patched, encoding="utf-8")
+    os.replace(tmp, target)
+    cache.set("chat_template_path", str(target))
+    log(f"chat template: Gemma 4 tool-loop fix written ({canonical[:12]} -> "
+        f"{hashlib.sha256(patched.encode('utf-8')).hexdigest()[:12]})")
+    return str(target)
+
+
+# --------------------------------------------------------------------------- #
 # Ollama blobs
 # --------------------------------------------------------------------------- #
 
@@ -2578,6 +2679,10 @@ def build_server_cmd(cache: Cache, ctx: int, port: int) -> list[str]:
     cmd = [exe] + ([sub] if sub else [])
     cmd += ["-m", cache.get("model_path"), "--host", LLAMA_HOST, "--port", str(port),
             "--jinja"]
+    # Model-specific and set only by the Gemma 4 fix block above.
+    template = cache.get("chat_template_path")
+    if template and "--chat-template-file" in flags:
+        cmd += ["--chat-template-file", str(template)]
     if {"-c", "--ctx-size"} & flags:
         cmd += ["-c", str(ctx)]
     if {"-fa", "--flash-attn"} & flags:
@@ -2720,6 +2825,9 @@ def phase_server(cache: Cache, args) -> str:
         log("this llama.cpp build has no --api-key - isolation cannot be enforced",
             "WARN")
 
+    # Populates cache.chat_template_path for Gemma 4 only; a no-op otherwise.
+    prepare_gemma4_template(cache, args)
+
     state, _ = server_health(port)
     if state == "loading":
         log("the server is starting, waiting up to 120s")
@@ -2732,23 +2840,33 @@ def phase_server(cache: Cache, args) -> str:
         if model_path and server_model_matches(port, model_path):
             auth, why = server_auth_state(port)
             if auth == "keyed":
-                log(f"a server with the right model and api key is already "
-                    f"running on port {port} - reusing it")
-                cache.set("server_cmd",
-                          mask_server_cmd(cache.get("server_cmd") or "", key))
-                cache.set("api_auth", auth)
-                return "ok"
-            if auth != "open":
+                template = cache.get("chat_template_path")
+                recorded = str(cache.get("server_cmd") or "")
+                if template and str(template) not in recorded:
+                    warn("the running server predates the Gemma 4 tool-loop fix; "
+                         "restarting it with the patched template")
+                    if args.no_start or args.check:
+                        return "fail"
+                    if not _stop_our_server(cache, port):
+                        return "fail"
+                else:
+                    log(f"a server with the right model and api key is already "
+                        f"running on port {port} - reusing it")
+                    cache.set("server_cmd", mask_server_cmd(recorded, key))
+                    cache.set("api_auth", auth)
+                    return "ok"
+            elif auth != "open":
                 warn(f"the server authentication could not be verified "
                      f"({auth}: {why}); reusing it as is")
                 cache.set("api_auth_unverified", auth)
                 return "ok"
-            log(f"port {port} serves the right model but is not protected "
-                f"({auth}: {why}) - restarting it with authentication", "WARN")
-            if args.no_start or args.check:
-                return "fail"
-            if not _stop_our_server(cache, port):
-                return "fail"
+            else:
+                log(f"port {port} serves the right model but is not protected "
+                    f"({auth}: {why}) - restarting it with authentication", "WARN")
+                if args.no_start or args.check:
+                    return "fail"
+                if not _stop_our_server(cache, port):
+                    return "fail"
         else:
             log(f"port {port} serves a DIFFERENT model", "WARN")
             if args.no_start or args.check:

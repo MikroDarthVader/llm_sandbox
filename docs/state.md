@@ -13,7 +13,7 @@ GPU, ключ) живут в `setup.json` и здесь не дублируют�
 | Раунды: apply → work → close, бюджеты из голосов прошлого раунда, fallback `pool/N` ([round.py:71-95](../scripts/round.py#L71-L95), [gov.py:217-229](../scripts/gov.py#L217-L229)) | LIFE: пул имён, grace-раунды, реальный архив/спавн, трекинг ссылок |
 | LLM-клиент: SSE-стриминг, tool calls, обрыв по таймеру, один retry, `--api-key` ([llm.py:46-154](../scripts/llm.py#L46-L154), [agents.py:27-142](../scripts/agents.py#L27-L142)) | USER: ответ пользователя; сейчас только inbox и broadcast |
 | 21 тулза: `run_bash`, memory×3, чаты×6, GOV×8, state×3 ([tools.py:24-40](../scripts/tools.py#L24-L40)) | PROMPT: целевая конституция и genesis; текущий промпт содержит дефекты (§7) |
-| Память агента на хосте, 1600 символов, атомарная запись ([memory.py](../scripts/memory.py)) | Токенизатор: лимиты в символах, не в токенах |
+| Память агента на хосте: доля живого контекста (`cfg.memory.share_of_context`, 7%), в символах-оценке, атомарная запись ([memory.py](../scripts/memory.py)) | Точные токены: токенизатора нет, лимит считается как доля × ctx × 4 симв/токен |
 | SOCIAL: чаты в SQLite, приватность, лимиты, unread-уведомления ([social.py](../scripts/social.py)) | Per-round safety timeout; учёт изменений среды |
 | GOV: `vote_budget`/`get_budget_votes`, proposals spawn/archive/request-to-user, кворум, доставки ([gov.py](../scripts/gov.py)) | spawn/archive не применяются: apply сообщает `not implemented` (§7) |
 | SEC: `cap_drop: ALL` + 9 add-back, `no-new-privileges`, ключ LLM вне контейнера ([docker-compose.yml](../docker-compose.yml)) | Изоляция — guardrail, не крепость: сборка без `--api-key` даёт предупреждение; `wrong-key`/`unknown` могут не чиниться; `run.py` делает keyless-пробу и предупреждает об открытом сервере, но не отказывается (E4, §3.8) |
@@ -27,7 +27,7 @@ llm_sandbox/
 ├── run.py                  запуск мира: docker compose up + runner.py
 ├── deploy.py               снимок среды по manifest.json в worlds/<имя>
 ├── manifest.json           whitelist копируемых файлов (23 записи)
-├── cfg.json                проектный конфиг мира (19 строк)
+├── cfg.json                проектный конфиг мира (20 строк)
 ├── docker-compose.yml      контейнер: ubuntu:22.04 + bind-mount ./world_state/fs:/root
 ├── setup.py                установщик окружения (9 фаз + --smoke; тема setup.md)
 ├── setup.json              машинный кеш, gitignore, в мир копируется
@@ -89,13 +89,14 @@ llm_sandbox/
 `TurnResult(..., "error")`; в `note` — только `type: msg`, без traceback.
 
 Ход `LLMAgent.take_turn` ([agents.py:85-135](../scripts/agents.py#L85-L135)): user-сообщение
-заканчивается инициатором **«Your turn begins now.»** ([context.py:43-54](../scripts/context.py#L43-L54)) —
-слабая модель должна понять, что это инструкция действовать, а не готовый документ. Дальше
+содержит имя, раунд, бюджет и задачу и заканчивается строкой `Task: …`
+([context.py:43-53](../scripts/context.py#L43-L53)); отдельной фразы-инициатора нет — она была
+костылём вокруг бага шаблона Gemma 4 и убрана, когда шаблон стали патчить (§5.1). Дальше
 продолжения после тулзов идут нативными assistant/tool-сообщениями. Если финал оказался
 EOS-only (0 контент-токенов, событие `gen` с `empty`), агент **один раз** добавляет
 user-сообщение-нудж и повторяет запрос, а в журнал пишет `warn`
-([agents.py:126-131](../scripts/agents.py#L126-L131)): живой probe дал 8/8 восстановлений,
-`test_005` прошёл без пустых финалов (см. §6).
+([agents.py:126-131](../scripts/agents.py#L126-L131)): это resilience, корневой баг закрыт
+фиксом chat-template в `setup.py` (§5.1).
 
 ### 3.2 LLM-клиент
 
@@ -137,8 +138,11 @@ docker CLI. **Отдельного лимита на bash нет** — толь�
 
 ### 3.4 Память
 
-`CHAR_LIMIT = 1600` символов — приближение «400 токенов × 4» ([memory.py:11](../scripts/memory.py#L11)).
-Данные: `world_state/agents/<name>.json`, `{memory: [{id, text}], next_id}`. Id монотонные и
+Лимит пула — доля живого контекста: `share_of_context` из `cfg.memory` (0.07 по умолчанию) ×
+длина контекста (`llm.context_tokens`, склеивается runner'ом из `setup.json.ctx`) × 4
+символа/токен ([memory.py:11-52](../scripts/memory.py#L11-L52)). Это оценка, а не токены: точный
+токенизатор — отдельный этап; без длины контекста (тестовый мир) действует fallback 1600
+символов. Данные: `world_state/agents/<name>.json`, `{memory: [{id, text}], next_id}`. Id монотонные и
 не переиспользуются. API write-only: три метода, чтения нет — память целиком рендерится в
 system message. Снимок берётся **в начале хода**, поэтому `memory_*` внутри хода меняют диск,
 но не текущее сообщение; новый снимок — со следующего хода (осознанно ради префикс-кеша).
@@ -285,7 +289,7 @@ gov — циан, reasoning — фиолетовый. Документ допи�
 
 ## 4. Конфигурация
 
-### 4.1 `cfg.json` — проектный конфиг (19 строк)
+### 4.1 `cfg.json` — проектный конфиг (20 строк)
 
 | Ключ | Значение | Кто читает | Вердикт |
 |---|---|---|---|
@@ -294,6 +298,7 @@ gov — циан, reasoning — фиолетовый. Документ допи�
 | `budget.total_pool_s` | 300.0 | `round.run_round`, `gov` | живой |
 | `budget.mrot_s` | 20.0 | `round._budgets`, `gov` | живой |
 | `gov.proposal_window_rounds` | 10 | `gov._window` | живой; в целевой схеме называется `proposals.lifetime_rounds` |
+| `memory.share_of_context` | 0.07 | `memory.char_limit`, `memory.render` | доля живого контекста; лимит в символах — оценка 4 симв/токен |
 | `llm.host` | 127.0.0.1 | `runner.load_cfg` | принудительно loopback |
 | `llm.port` | 8090 | `runner.load_cfg` | фолбэк: env от `run.py` и `setup.json` важнее |
 | `llm.max_tokens`, `temperature`, `top_p`, `top_k` | 600 / 1.0 / 0.95 / 64 | `agents.LLMAgent` | живые |
@@ -311,8 +316,10 @@ gov — циан, reasoning — фиолетовый. Документ допи�
 строка `setup.json` в `manifest.json` копирует кеш в мир на момент снимка. Владелец копии —
 `setup.py` мира: после смены ключа/порта мир до-провижнят повторным `setup`.
 
-Кто читает: `port` и `api_key` — `run.py`/`runner.load_cfg` (через env); `docker` и `image` —
-`run.py`; остальное — `setup.py`. Порядок адреса: `LLM_SANDBOX_LLM_PORT` → `setup.json.port` →
+Кто читает: `port`, `api_key` и `ctx` — `run.py`/`runner.load_cfg` (через env
+`LLM_SANDBOX_LLM_PORT`/`LLM_SANDBOX_API_KEY`/`LLM_SANDBOX_LLM_CTX`; `ctx` попадает в
+`cfg.llm.context_tokens`); `docker` и `image` — `run.py`; `server_cmd` и `chat_template_path` —
+`setup.py`; остальное — `setup.py`. Порядок адреса: `LLM_SANDBOX_LLM_PORT` → `setup.json.port` →
 `cfg.json.llm.port`; host всегда `127.0.0.1`.
 
 Write-only ключи (15, пишутся и не читаются): `api_auth`, `api_auth_unverified`, `gpu_name`,
@@ -329,11 +336,13 @@ Write-only ключи (15, пишутся и не читаются): `api_auth`,
 ### 4.3 Чего в `cfg.json` нет
 
 Ключи целевой схемы, которых нет: `container.name`, `container.volume`,
-`budget.memory_limit_tokens`, `proposals.*` (вместо них `gov.proposal_window_rounds`),
+`proposals.*` (вместо них `gov.proposal_window_rounds`),
 `lifecycle.*` (grace), `timers.round_safety_timeout_s`, `names.pool`, `user_task`, `genesis`,
 `llm.model`, `llm.num_ctx`, `llm.num_predict`. Валидации конфига нет: `deploy.py` не открывает
 `cfg.json`, проверка `TOTAL/N >= MROT` живёт только в `gov` при спавне.
-`rounds` и `agents[]` — временные ограничители; `agent_type`/`stub` удалены.
+`cfg.memory.share_of_context` вместо целевого «лимита в токенах»: точные токены — после
+токенизатора (roadmap §4 п.13). `rounds` и `agents[]` — временные ограничители;
+`agent_type`/`stub` удалены.
 
 ## 5. Инференс
 
@@ -350,6 +359,12 @@ GGUF-метаданных, `plan_context` считает `ctx_safe..ctx_max` и�
 если RAM ≤ 16 ГиБ; `--api-key`, если сборка умеет; `--reasoning-budget 0` (или `--reasoning
 off`) — автоматически. `--device` — если поддерживается, иначе предупреждение. Команда не
 хранится константой; в `setup.json.server_cmd` она с маскированным ключом.
+
+**Gemma 4 chat-template fix (model-specific, 2026-12-07).** Перед запуском `prepare_gemma4_template`
+при `model_arch == gemma4` читает `tokenizer.chat_template` из GGUF, патчит одну ветку
+(canonical-шаблон не открывает `<|turn>model` после `tool_response` при выключенном thinking) и
+кладёт файл в `resources/chat_templates/`; `build_server_cmd` добавляет `--chat-template-file`.
+Неизвестный шаблон не патчится. Подробности — [`setup.md`](setup.md) §5.1.
 
 ### 5.2 Отвергнутое: `--swa-full`
 
@@ -474,11 +489,13 @@ MROT 20 s: без голосов каждому ходу 100 s). Это тест
 3. **Принято:** нативный tool-loop + инициатор «Your turn begins now.» в конце user-сообщения
    + один user-нудж, если финал пуст (`EMPTY_FINAL_NUDGE`, плюс `warn`). Probe: 8/8 пустых
    ответов восстановились в текст. `test_005` (3 агента, 2 раунда): 31 запрос, 25 тулзов,
-   **0 пустых финалов**, все 6 ходов `done` с текстом, wall 29.27 s.
+   **0 пустых финалов**, все 6 ходов `done` с текстом, wall 29.27 s. Позже (2026-12-07)
+   инициатор убран после фикса chat-template Gemma 4 (§3.1, §5.1); nudge оставлен как resilience.
 
 Артефакты всех прогонов — `worlds/test_00N/world_state/logs/` (в git не входят).
-**Состояние на 2026-12-07:** E1–E3 закрыты, живой `setup.py --smoke` и миры `test_001`–`test_005`
-прошли; сервисы остановлены; открытые проблемы и handoff — `working_notes.md` §0.
+**Состояние на 2026-12-07:** E1–E4 закрыты (E4 — 2026-12-07), живой `setup.py --smoke` и миры
+`test_001`–`test_005` прошли; сервисы остановлены; открытые проблемы и handoff —
+`working_notes.md` §0.
 
 
 ## 7. Дефекты и ограничения
@@ -497,16 +514,17 @@ MROT 20 s: без голосов каждому ходу 100 s). Это тест
 | D7 | P2 | Синтаксически валидный, но schema-битый `agents/<name>.json` может уронить ход; битый JSON — уже нет | [memory.py:56-69](../scripts/memory.py#L56-L69) |
 | D8 | P2 | Буфер генерации не очищается при ошибке LLM и может протечь в следующий `gen` | [runner.py:121-139](../scripts/runner.py#L121-L139), [agents.py:85-122](../scripts/agents.py#L85-L122) |
 | D9 | P2 | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
-| D10 | P2 | Тест `memory: snapshot is rendered` — тавтология `and True or True`; `test_setup.py` зависит от `nvidia-smi`/`netsh` | [test_runtime.py:141-142](../tests/test_runtime.py#L141-L142), [test_setup.py:149-150](../tests/test_setup.py#L149-L150) |
+| D10 | P2 | `test_setup.py` делает реальные локальные пробы (`nvidia-smi`/`netsh`), поэтому набор зависит от машины; это документированное исключение из «полностью офлайн» | [test_setup.py:148-158](../tests/test_setup.py#L148-L158) |
 | D11 | P2 | Мёртвые ссылки на удалённый `docs/design.md` в `gov.py`/`social.py` | [gov.py:11](../scripts/gov.py#L11), [social.py:7](../scripts/social.py#L7) |
 | D12 | P1 | Нет лимитов ресурсов/рестарта: fork bomb, mem hog, kill PID1, лог-флуд могут убить песочницу; сеть/loopback открыты; отдельного Linux-пользователя на агента нет | [docker-compose.yml](../docker-compose.yml), [world_rules.md](world_rules.md) §4 |
 | D13 | P1 | Нет версии/миграции `world.json`/`gov.json`/`chats.db`: новые поля LIFE могут сломать resume молча | [runner.py](../scripts/runner.py), [gov.py](../scripts/gov.py), [social.py](../scripts/social.py) |
 
-Ограничения, принятые сознательно: нет токенизатора (лимиты в символах); нет per-round safety
+Ограничения, принятые сознательно: нет токенизатора (лимиты в символах: память — оценка от
+доли контекста, чаты/чтение — фиксированные); нет per-round safety
 timeout 900 s; нет учёта изменений среды; промпты — не целевая конституция; агенты заданы
 списком в `cfg.json`, спавна нет. Gemma 4 E4B иногда завершает ход чистым EOS после tool result
-(баг canonical-шаблона/модели, не сети); митигация — инициатор в user-сообщении и один nudge,
-см. §6 и `working_notes.md` §0.
+(баг canonical-шаблона/модели, не сети); 2026-12-07 добавлен model-specific фикс chat-template
+в `setup.py` (§5.1), один nudge оставлен как resilience. См. §6 и `working_notes.md` §0.
 
 ## 8. Тесты
 

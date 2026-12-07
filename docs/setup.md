@@ -4,7 +4,8 @@
 изменения — отдельным решением и с обновлением этого файла. Разрешённые исключения 2026-12-04:
 `--smoke` (один реальный раунд + проверка изоляции) и пайплайн «setup едет в мир и провижнит
 свой каталог» (§12); 2026-12-06 — smoke-задача вынесена в `SMOKE_TASK` в `setup.py`, чтобы
-`prompts/user_task.md` оставался для реальной задачи. Этот документ — единственный источник правды про `setup.py`: фазы, CLI,
+`prompts/user_task.md` оставался для реальной задачи; 2026-12-07 — model-specific фикс
+chat-template Gemma 4 (§5.1, §12). Этот документ — единственный источник правды про `setup.py`: фазы, CLI,
 схема `setup.json`, контракт вывода, проблемы, тесты, заморозка, известные дефекты.
 Рантайм мира — [state.md](state.md), замысел — [architecture.md](architecture.md), правила
 мира — [world_rules.md](world_rules.md), процесс — [working_notes.md](working_notes.md).
@@ -101,9 +102,10 @@ L1-прогон не заменяет L0: compose-валидация выпол�
   есть своя копия. Владелец копии — `setup.py` мира: после смены ключа/порта мир до-провижнят
   повторным `setup`.
 
-**Кто читает.** `port` и `api_key` — `run.py` и `scripts/runner.py:load_cfg` (через env
-`LLM_SANDBOX_LLM_PORT`/`LLM_SANDBOX_API_KEY`); `docker` и `image` — `run.py`; остальные ключи —
-`setup.py`. `cfg.json.llm` остаётся фолбэком для мира без `setup.json`.
+**Кто читает.** `port`, `api_key` и `ctx` — `run.py` и `scripts/runner.py:load_cfg` (через env
+`LLM_SANDBOX_LLM_PORT`/`LLM_SANDBOX_API_KEY`/`LLM_SANDBOX_LLM_CTX`); `docker` и `image` —
+`run.py`; `server_cmd` и `chat_template_path` — сам `setup.py` (`phase_server`/`build_server_cmd`);
+остальные ключи — `setup.py`. `cfg.json.llm` остаётся фолбэком для мира без `setup.json`.
 
 | Группа | Ключи (все, что пишет код) |
 |---|---|
@@ -113,7 +115,7 @@ L1-прогон не заменяет L0: compose-валидация выпол�
 | model | `model_path`, `model_size_mib`, `model_arch`, `model_ctx_train`, `model_has_template`, `model_fingerprint`, `model_sha256`, `model_repo` |
 | port | `port` |
 | context | `ctx` |
-| server | `server_pid`, `server_started_at`, `server_cmd` |
+| server | `server_pid`, `server_started_at`, `server_cmd`, `chat_template_path` (только Gemma 4) |
 | sec | `api_key`, `api_auth`, `api_auth_unverified` |
 | smoke | `smoke_level`, `smoke_at` |
 | переопределения | `device` (только `--device`) |
@@ -181,7 +183,21 @@ Docker Desktop пробрасывает `host.docker.internal` на loopback х�
   ([working_notes.md](working_notes.md) §4).
 
 Мир получает токен от `run.py` через `LLM_SANDBOX_API_KEY` (живой `setup.json` важнее копии в
-мире).
+мире), длину контекста — через `LLM_SANDBOX_LLM_CTX`.
+
+**Gemma 4: фикс chat-template (model-specific, 2026-12-07).** Перед запуском `phase_server`
+вызывает `prepare_gemma4_template`: только для `model_arch == gemma4`, только с
+`model_has_template` и только если сборка знает `--chat-template-file`. Из GGUF читается
+`tokenizer.chat_template`, к известному фрагменту (ветка `tool_response` при выключенном
+thinking) применяется патч, открывающий `<|turn>model`; результат пишется в
+`resources/chat_templates/gemma4-<sha12>.jinja` и передаётся серверy через `--chat-template-file`.
+Неизвестная версия шаблона не патчится: предупреждение, фикс выключается (empty-final nudge
+остаётся как resilience). Если на порту уже работает наш keyed-сервер без этого флага,
+`phase_server` перезапускает его в обычном прогоне; при `--check`/`--no-start` — `fail`.
+Блок в `setup.py` помечен как model-specific и не меняет остальной установщик. Причина:
+canonical-шаблон Gemma 4 не открывает ход модели после `tool_response` при
+`enable_thinking: false`, сервер отдаёт один EOS-токен; фикс позволил убрать фразу-инициатор
+из user-сообщения (`scripts/context.py`).
 
 ## 6. Контракт вывода (UX)
 
@@ -230,6 +246,7 @@ VRAM, URL/PID сервера и команда остановки, блок `nex
 |---|---|---|
 | llama.cpp | `resources/llama.cpp/` (`TOOLS_DIR`) | переносимая CUDA-сборка: zip + `cudart`, распаковка на месте; **не системная установка** — PATH, реестр, меню «Пуск» не трогаются |
 | модели | `resources/models/` (`MODELS_DIR`) | скачанные GGUF; старые модели не удаляются при смене модели |
+| chat-templates | `resources/chat_templates/` | патченный Gemma 4 шаблон (`gemma4-<sha12>.jinja`), пишется блоком фикса; gitignored |
 | ollama-блобы | `~/.ollama/models/` | читаются как источник готовых GGUF (manifest → blob); ничего не копируется |
 | venv | `venv/` | создаётся в репозитории; gitignored |
 | логи | `logs/` | `setup.log` (append), `report.txt` (перезапись), `llama-server.log` (append) |
@@ -442,6 +459,11 @@ python tests\test_setup_scenarios.py
 принадлежит эксперименту и на smoke не влияет. Второе исключение того же дня (E3): строка
 `smoke` в `phase_report` различает L0 (`compose only`) и L1 (`L1: round + isolation`) по статусу
 фазы; логика фаз не менялась.
+**Исключение 2026-12-07.** Model-specific фикс chat-template Gemma 4 в `setup.py`: один явно
+помеченный блок (`GEMMA4_*`, `gguf_chat_template`, `patch_gemma4_template`,
+`prepare_gemma4_template`) плюс две точки встраивания (`build_server_cmd`, `phase_server`).
+Guard — архитектура `gemma4` и известный фрагмент canonical-шаблона; другое не патчится.
+Остальной установщик не менялся; причина — баг шаблона (EOS-only финал после tool result).
 Остальные изменения установщика по-прежнему требуют отдельного решения и обновления этого
 документа.
 

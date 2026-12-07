@@ -44,11 +44,12 @@ def build_user_message(agent: str, round_n: int, budget_s: float, task: str,
                        broadcast: str = "") -> str:
     """The volatile part of the prompt: identity, round, budget, task.
 
-    The closing line is the initiator: it tells a weak model that this is an
-    instruction to act now, not a finished document to read.
+    The message ends with the task; there is no extra initiator line - the
+    EOS-only tool-loop bug it worked around is fixed in the chat template
+    itself (prepare_gemma4_template in setup.py).
     """
     message = (f"Your name: {agent}. Round {round_n}. "
                f"Your budget: {budget_s:.1f}s.")
     if broadcast:
         message += f"\nMessage from the user: {broadcast}"
-    return message + f"\nTask: {task}\nYour turn begins now."
+    return message + f"\nTask: {task}"

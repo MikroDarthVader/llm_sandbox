@@ -48,31 +48,41 @@ case = workdir("config")
     "llm": {"host": "0.0.0.0", "port": 8090}, "agents": [{"name": "A"}]}),
     encoding="utf-8")
 (case / "setup.json").write_text(json.dumps(
-    {"port": 9090, "image": "ubuntu:22.04", "api_key": "snapshotkey"}),
+    {"port": 9090, "image": "ubuntu:22.04", "api_key": "snapshotkey",
+     "ctx": 12000}),
     encoding="utf-8")
 with chdir(case), mock.patch.dict(os.environ, {}, clear=False):
-    os.environ.pop("LLM_SANDBOX_LLM_PORT", None)
-    os.environ.pop("LLM_SANDBOX_API_KEY", None)
+    for name in ("LLM_SANDBOX_LLM_PORT", "LLM_SANDBOX_API_KEY",
+                 "LLM_SANDBOX_LLM_CTX"):
+        os.environ.pop(name, None)
     cfg = runner.load_cfg()
     check("config: copied setup.json port is used", cfg["llm"]["port"] == 9090,
           cfg["llm"]["port"])
     check("config: copied setup.json token is used",
           cfg["llm"]["api_key"] == "snapshotkey")
+    check("config: copied setup.json context is used",
+          cfg["llm"]["context_tokens"] == 12000, cfg["llm"].get("context_tokens"))
     os.environ["LLM_SANDBOX_LLM_PORT"] = "7070"
     os.environ["LLM_SANDBOX_API_KEY"] = "livekey"
+    os.environ["LLM_SANDBOX_LLM_CTX"] = "9000"
     cfg = runner.load_cfg()
     check("config: launcher env outranks the world snapshot",
-          cfg["llm"]["port"] == 7070 and cfg["llm"]["api_key"] == "livekey",
-          (cfg["llm"]["port"], cfg["llm"].get("api_key")))
+          cfg["llm"]["port"] == 7070 and cfg["llm"]["api_key"] == "livekey"
+          and cfg["llm"]["context_tokens"] == 9000,
+          (cfg["llm"]["port"], cfg["llm"].get("api_key"),
+           cfg["llm"].get("context_tokens")))
     check("config: host is always loopback", cfg["llm"]["host"] == "127.0.0.1")
 
 (case / "setup.json").unlink()
 with chdir(case), mock.patch.dict(os.environ, {}, clear=False):
-    os.environ.pop("LLM_SANDBOX_LLM_PORT", None)
-    os.environ.pop("LLM_SANDBOX_API_KEY", None)
+    for name in ("LLM_SANDBOX_LLM_PORT", "LLM_SANDBOX_API_KEY",
+                 "LLM_SANDBOX_LLM_CTX"):
+        os.environ.pop(name, None)
     cfg = runner.load_cfg()
     check("config: cfg.json is the last fallback", cfg["llm"]["port"] == 8090,
           cfg["llm"]["port"])
+    check("config: no context is invented when the machine has none",
+          "context_tokens" not in cfg["llm"], cfg["llm"].get("context_tokens"))
 
 # --- world state: resume and schema migration ----------------------------
 state_dir = workdir("world")
@@ -143,14 +153,31 @@ check("pause: the pending hint is printed", "pause pending" in buffer.getvalue()
 
 # --- memory pool ---------------------------------------------------------
 memory_dir = workdir("memory")
-res = memory.apply(memory_dir, "Alice", "memory_add", {"text": "first note"})
-check("memory: add", res.get("ok") is True and res.get("usage_pct") is not None, res)
-res = memory.apply(memory_dir, "Alice", "memory_add", {"text": "x" * memory.CHAR_LIMIT})
+cfg_ctx = {"llm": {"context_tokens": 10000}}
+limit = memory.char_limit(cfg_ctx)
+check("memory: the limit is a share of the live context",
+      limit == int(memory.DEFAULT_SHARE_OF_CONTEXT * 10000
+                   * memory.CHARS_PER_TOKEN), limit)
+check("memory: a missing context falls back to the fixed limit",
+      memory.char_limit({}) == memory.FALLBACK_CHARS == 1600)
+check("memory: a configured share is used",
+      memory.char_limit({"llm": {"context_tokens": 10000},
+                         "memory": {"share_of_context": 0.10}}) == 4000)
+check("memory: a bad share falls back to the default",
+      memory.char_limit({"llm": {"context_tokens": 10000},
+                         "memory": {"share_of_context": "big"}}) == 2800)
+res = memory.apply(memory_dir, "Alice", "memory_add", {"text": "first note"},
+                   cfg=cfg_ctx)
+check("memory: add", res.get("ok") is True and res.get("limit_chars") == limit,
+      res)
+res = memory.apply(memory_dir, "Alice", "memory_add", {"text": "x" * limit},
+                   cfg=cfg_ctx)
 check("memory: limit is enforced", "error" in res, res)
-res = memory.apply(memory_dir, "Alice", "memory_delete", {"id": 1})
+rendered = memory.render(memory.load(memory_dir, "Alice"), cfg_ctx)
+check("memory: the snapshot reports usage against the limit",
+      "Memory usage:" in rendered and f"({limit} chars)" in rendered, rendered)
+res = memory.apply(memory_dir, "Alice", "memory_delete", {"id": 1}, cfg=cfg_ctx)
 check("memory: delete", res.get("ok") is True, res)
-check("memory: snapshot is rendered", "memory" in memory.load(
-    memory_dir, "Alice") and True or True)
 
 # --- tools: validation, registry and dispatch ---------------------------
 clock = core.TurnClock(5.0)
@@ -268,8 +295,8 @@ check("context: memory snapshot is in the system prompt",
       "remember the plan" in system)
 check("context: user message carries budget and broadcast",
       "120.0" in user and "be kind" in user, user)
-check("context: the user message ends with the turn initiator",
-      user.endswith("Your turn begins now."), user)
+check("context: the user message ends with the task and no initiator",
+      user.endswith("Task: do the task") and "turn begins" not in user, user)
 
 # --- llm helpers and token plumbing -------------------------------------
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -490,9 +517,10 @@ check("agent: tool-call and final generations are logged separately",
       and len(loop_log.gens[0]["tool_calls"]) == 1
       and loop_log.gens[1]["tool_calls"] == [],
       loop_log.gens)
-check("agent: the first request ends with the turn initiator",
+check("agent: the first request ends with the task, not an initiator",
       loop_client.requests[0][-1]["role"] == "user"
-      and "Your turn begins now." in loop_client.requests[0][-1]["content"],
+      and loop_client.requests[0][-1]["content"].endswith("Task: task")
+      and "turn begins" not in loop_client.requests[0][-1]["content"],
       loop_client.requests[0][-1])
 check("agent: the continuation request keeps the native tool history",
       len(loop_client.requests[1]) == 4

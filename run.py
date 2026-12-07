@@ -180,6 +180,10 @@ def main() -> int:
         env["LLM_SANDBOX_LLM_PORT"] = str(port)
     if api_key:
         env["LLM_SANDBOX_API_KEY"] = api_key
+    context_tokens = machine.get("ctx")
+    if isinstance(context_tokens, int) and not isinstance(context_tokens, bool) \
+            and context_tokens > 0:
+        env["LLM_SANDBOX_LLM_CTX"] = str(context_tokens)
     try:
         try:
             subprocess.run([docker, "compose", "-f", "docker-compose.yml", "up", "-d"],

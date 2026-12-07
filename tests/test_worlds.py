@@ -356,6 +356,8 @@ check("run: state comes from the shared worlds module",
       "from worlds import" in run_source and "STATE_DIR" in run_source)
 check("run: the launcher passes the api key to the runner",
       "LLM_SANDBOX_API_KEY" in run_source)
+check("run: the launcher passes the context length to the runner",
+      "LLM_SANDBOX_LLM_CTX" in run_source)
 compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 check("compose: the agent files mount uses world_state/fs",
       "./world_state/fs:/root" in compose, compose[:200])

@@ -281,9 +281,9 @@ def _env_int(name: str) -> int | None:
 def load_cfg() -> dict:
     """World cfg.json plus the machine part.
 
-    One owner per fact, in this order for the server address and token:
-      1. LLM_SANDBOX_LLM_PORT / LLM_SANDBOX_API_KEY from the launcher (run.py
-         passes the live host setup.json values),
+    One owner per fact, in this order for the server address, token and context:
+      1. LLM_SANDBOX_LLM_PORT / LLM_SANDBOX_API_KEY / LLM_SANDBOX_LLM_CTX from
+         the launcher (run.py passes the live host setup.json values),
       2. setup.json copied into the world (a moved world may carry a stale one),
       3. cfg.json llm.port (project fallback).
     """
@@ -291,20 +291,25 @@ def load_cfg() -> dict:
     llm = cfg.setdefault("llm", {})
     port = _env_int("LLM_SANDBOX_LLM_PORT")
     api_key = os.environ.get("LLM_SANDBOX_API_KEY") or None
+    context = _env_int("LLM_SANDBOX_LLM_CTX")
     machine_file = Path("setup.json")
-    if machine_file.is_file() and (port is None or api_key is None):
+    if machine_file.is_file() and (port is None or api_key is None or context is None):
         try:
             machine = json.loads(machine_file.read_text(encoding="utf-8-sig"))
             if port is None:
                 port = int(machine.get("port") or 0) or None
             if api_key is None:
                 api_key = str(machine.get("api_key") or "") or None
+            if context is None:
+                context = int(machine.get("ctx") or 0) or None
         except (OSError, ValueError) as exc:
             print(f"[warn] setup.json unreadable ({exc}); using cfg.json llm.*")
     if port is not None:
         llm["port"] = port
     if api_key:
         llm["api_key"] = api_key
+    if context is not None:
+        llm["context_tokens"] = context
     llm["host"] = "127.0.0.1"
     return cfg
 
