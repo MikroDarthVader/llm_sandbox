@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -112,7 +113,7 @@ with mock.patch.object(runner, "STATE", state_dir):
     broadcast.write_text("{broken", encoding="utf-8")
     check("world: corrupt broadcast is ignored", runner.load_broadcast(1) == "")
 
-# --- world_state layout, pause hint and journal events -------------------
+# --- world_state layout, graceful stop and journal events ----------------
 layout_root = workdir("layout") / "world_state"
 with mock.patch.object(runner, "STATE", layout_root):
     logger = runner.Logger()
@@ -138,18 +139,26 @@ with mock.patch.object(runner, "STATE", layout_root):
           len(gens) == 2
           and gens[0]["calls"] == 0 and gens[0]["empty"] is True
           and gens[1]["calls"] == 1 and gens[1]["empty"] is False, gens)
-buffer = io.StringIO()
-runner._stop["flag"] = True
+
+stop_out = io.StringIO()
+runner._stop["flag"] = False
 try:
-    with quiet():
-        pass
-    from contextlib import redirect_stdout
-    with redirect_stdout(buffer):
-        runner.Logger._pause_pending()
+    with redirect_stdout(stop_out):
+        runner._sigint(None, None)
+    check("stop: the first Ctrl+C asks to finish the current round",
+          runner._stop["flag"] and "finishing the current round" in stop_out.getvalue(),
+          stop_out.getvalue().strip())
+    try:
+        runner._sigint(None, None)
+        second_stop = False
+    except KeyboardInterrupt:
+        second_stop = True
+    check("stop: the second Ctrl+C exits immediately", second_stop)
 finally:
     runner._stop["flag"] = False
-check("pause: the pending hint is printed", "pause pending" in buffer.getvalue(),
-      buffer.getvalue().strip())
+runner_source = (ROOT / "scripts" / "runner.py").read_text(encoding="utf-8")
+check("stop: there is no pause menu inside a run", "pause menu" not in runner_source
+      and "def pause(" not in runner_source)
 
 # --- memory pool ---------------------------------------------------------
 memory_dir = workdir("memory")

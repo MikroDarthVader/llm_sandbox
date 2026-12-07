@@ -1,8 +1,10 @@
-"""Entry point: world persistence, the round loop, logging and pause/broadcast.
+"""Entry point: world persistence, the round loop, logging and broadcast.
 
 The runner owns only the world container around rounds: it loads (or resumes)
 `world_state/world.json`, reports each round to the console and the JSONL
-journal, saves after every round, and handles Ctrl+C / the optional pause.
+journal, saves after every round, and turns Ctrl+C into a graceful stop after the
+current round. Pause is only between runs: the process exits and the next
+`run.py` resumes the saved world (U-014).
 """
 from __future__ import annotations
 
@@ -30,16 +32,14 @@ except Exception:                                   # noqa: BLE001
 
 STATE = Path(STATE_DIR)
 _stop = {"flag": False}
-PAUSE_HINT = ("      [pause pending] the round finishes, then the pause menu opens; "
-              "Ctrl+C again = exit now (this round is not counted)")
 
 
 def _sigint(sig, frm):
     if _stop["flag"]:
-        raise KeyboardInterrupt          # second Ctrl+C = hard exit
+        raise KeyboardInterrupt          # second Ctrl+C = exit now
     _stop["flag"] = True
-    print("\n[ctrl+c] pause requested: finishing the current round, "
-          "then the pause menu opens")
+    print("\n[ctrl+c] stop requested: finishing the current round, then the run "
+          "ends (the world is saved; start run.py again to continue)")
     print("[ctrl+c] press Ctrl+C again to exit now "
           "(the current round is not counted)")
 
@@ -54,11 +54,6 @@ class Logger:
         self._html = runlog.Renderer(STATE / "logs" / "run.html")
         self._html_broken = False
         print(f"[log] human run log: {STATE / 'logs' / 'run.html'}")
-
-    @staticmethod
-    def _pause_pending() -> None:
-        if _stop["flag"]:
-            print(PAUSE_HINT)
 
     @staticmethod
     def _redacted(cfg: dict) -> dict:
@@ -109,7 +104,6 @@ class Logger:
               f"| {each:.2f}s each")
         print(f"    order: {' -> '.join(order)}")
         self._j("round_start", round=n, pool_s=pool, each_s=each, order=order)
-        self._pause_pending()
 
     def turn_start(self, name, budget):
         print(f"\n  > {name} budget {budget:.2f}s")
@@ -169,13 +163,11 @@ class Logger:
         self._j("turn", agent=result.agent, budget_s=result.budget_s,
                 elapsed_s=result.elapsed_s, ended_by=result.ended_by,
                 actions=result.actions, note=result.note)
-        self._pause_pending()
 
     def round_end(self, n, wall, pool, results):
         print(f"\n=== ROUND {n} END === wall {wall:.2f}s of {pool:.2f}s "
               f"| {max(0.0, pool - wall):.2f}s saved")
         self._j("round_end", round=n, wall_s=wall, pool_s=pool)
-        self._pause_pending()
 
     def summary(self, reports):
         wall = sum(report.wall_s for report in reports)
@@ -248,29 +240,13 @@ def load_broadcast(round_n: int) -> str:
 
 
 def save_broadcast(text: str, round_n: int) -> None:
+    """Write the next round's user message; used by tests and the user between runs."""
     path = STATE / "admin" / "broadcast.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps({"for_round": round_n, "text": text},
                               ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
-
-
-def pause(world: WorldState) -> bool:
-    """False = save & quit. Typed text becomes the next round's broadcast."""
-    print(f"\n--- pause after round {world.round} (world saved) ---")
-    print("  Enter = continue; 'exit' = quit; any other text = message to all "
-          "agents in the next round")
-    try:
-        message = input("broadcast to agents (Enter=continue, 'exit'=quit): ").strip()
-    except EOFError:
-        return True
-    if message.lower() == "exit":
-        return False
-    if message:
-        save_broadcast(message, world.round + 1)
-        print(f"[broadcast saved for round {world.round + 1}]")
-    return True
 
 
 def _env_int(name: str) -> int | None:
@@ -371,9 +347,9 @@ def main() -> int:
                 raise
             save_world(world)
             if _stop["flag"]:
-                _stop["flag"] = False
-                if not pause(world):
-                    break
+                print("[stop] the world is saved after this round; pause is only "
+                      "between runs - start run.py again to continue")
+                break
     except KeyboardInterrupt:
         print("\n[hard stop]")
         print("[hard stop] the current round was not counted and is replayed on "

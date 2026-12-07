@@ -90,11 +90,11 @@ check("vote_budget: the same agent may vote in the next round",
 # allocate(round N) must read the votes of round N-1 only.
 round2 = gov.allocate(str(vote_dir), 2, ALIVE3, 300, 20)
 check("vote_budget: round-2 budgets come from round-1 votes",
-      near(round2["Bob"], 126.667) and near(round2["Carol"], 126.667)
-      and near(round2["Alice"], 46.667), round2)
+      near(round2["Bob"], 133.333) and near(round2["Carol"], 133.333)
+      and near(round2["Alice"], 33.333), round2)
 round3 = gov.allocate(str(vote_dir), 3, ALIVE3, 300, 20)
 check("vote_budget: votes are isolated per round",
-      near(round3["Carol"], 153.333) and near(round3["Bob"], 73.333),
+      near(round3["Carol"], 166.667) and near(round3["Bob"], 66.667),
       round3)
 view1 = gov.get_budget_votes(str(vote_dir), "Alice", 1, ALIVE3)
 view2 = gov.get_budget_votes(str(vote_dir), "Alice", 2, ALIVE3)
@@ -114,7 +114,7 @@ check("budget example: Alice votes Bob",
 check("budget example: Bob votes Alice and Carol",
       gov.vote_budget(str(example), "Bob", 1, ["Alice", "Carol"], ALIVE3)
       == {"ok": True})
-# Carol abstains: D=240, a share is 80.
+# Carol abstains. The whole 300 s round budget is split by votes (no MROT base).
 view = gov.get_budget_votes(str(example), "Carol", 1, ALIVE3)
 percent = view["percentages"]
 check("budget example: percentages 27.8 / 44.4 / 27.8",
@@ -124,9 +124,9 @@ check("budget example: percentages 27.8 / 44.4 / 27.8",
 check("budget example: percentages sum to 100",
       abs(sum(percent.values()) - 100.0) <= 0.2, sum(percent.values()))
 budgets = gov.allocate(str(example), 2, ALIVE3, 300, 20)
-check("budget example: round-2 budgets 86.667 / 126.667 / 86.667",
-      near(budgets["Alice"], 86.667) and near(budgets["Bob"], 126.667)
-      and near(budgets["Carol"], 86.667), budgets)
+check("budget example: round-2 budgets 83.333 / 133.333 / 83.333",
+      near(budgets["Alice"], 83.333) and near(budgets["Bob"], 133.333)
+      and near(budgets["Carol"], 83.333), budgets)
 check("budget example: budgets sum to the pool",
       abs(sum(budgets.values()) - 300.0) <= 0.02, sum(budgets.values()))
 check("budget example: an abstainer has no recorded vote",
@@ -144,23 +144,23 @@ one = workdir()
 gov.vote_budget(str(one), "Alice", 1, ["Bob"], ALIVE3)
 one_budgets = gov.allocate(str(one), 2, ALIVE3, 300, 20)
 check("budget: a single target collects the whole share",
-      near(one_budgets["Bob"], 153.333)
-      and near(one_budgets["Alice"], 73.333)
-      and near(one_budgets["Carol"], 73.333), one_budgets)
+      near(one_budgets["Bob"], 166.667)
+      and near(one_budgets["Alice"], 66.667)
+      and near(one_budgets["Carol"], 66.667), one_budgets)
 check("budget: abstainers smear their share over everyone, self included",
-      one_budgets["Carol"] > 20.0 and one_budgets["Bob"] > one_budgets["Carol"],
+      one_budgets["Carol"] > 0.0 and one_budgets["Bob"] > one_budgets["Carol"],
       one_budgets)
 
 several = workdir()
 gov.vote_budget(str(several), "Alice", 1, ["Bob", "Carol"], ALIVE3)
 several_budgets = gov.allocate(str(several), 2, ALIVE3, 300, 20)
 check("budget: a share is split evenly over several names",
-      near(several_budgets["Bob"], 113.333)
-      and near(several_budgets["Carol"], 113.333)
-      and near(several_budgets["Alice"], 73.333), several_budgets)
+      near(several_budgets["Bob"], 116.667)
+      and near(several_budgets["Carol"], 116.667)
+      and near(several_budgets["Alice"], 66.667), several_budgets)
 check("budget: each of several targets gains half the voter share",
-      near(several_budgets["Bob"] - several_budgets["Alice"], 40.0)
-      and near(several_budgets["Carol"] - several_budgets["Alice"], 40.0),
+      near(several_budgets["Bob"] - several_budgets["Alice"], 50.0)
+      and near(several_budgets["Carol"] - several_budgets["Alice"], 50.0),
       several_budgets)
 
 empty = workdir()
@@ -184,22 +184,24 @@ check("get_budget_votes: no votes -> your_vote is None",
 degenerate = workdir()
 gov.vote_budget(str(degenerate), "Alice", 1, ["Bob"], ALIVE3)
 degenerate_budgets = gov.allocate(str(degenerate), 2, ALIVE3, 45, 20)
-check("budget: D<=0 -> equal split of the total (15.0 each)",
-      all(near(degenerate_budgets[name], 15.0) for name in ALIVE3),
-      degenerate_budgets)
-check("budget: D<=0 -> never a negative budget",
+check("budget: a small pool still splits by votes (no MROT base)",
+      near(degenerate_budgets["Bob"], 25.0)
+      and near(degenerate_budgets["Alice"], 10.0)
+      and near(degenerate_budgets["Carol"], 10.0), degenerate_budgets)
+check("budget: no negative budgets",
       all(value >= 0.0 for value in degenerate_budgets.values()),
       degenerate_budgets)
-check("budget: D<=0 -> budgets sum to the total",
+check("budget: budgets sum to the total",
       near(sum(degenerate_budgets.values()), 45.0),
       sum(degenerate_budgets.values()))
 degenerate_view = gov.get_budget_votes(str(degenerate), "Alice", 1, ALIVE3,
                                        45, 20)
-check("get_budget_votes: D<=0 -> equal percentages",
-      all(abs(degenerate_view["percentages"][name] - 100.0 / 3) <= 0.2
-          for name in ALIVE3), degenerate_view["percentages"])
-check("get_budget_votes: D<=0 -> equal_split is True",
-      degenerate_view["equal_split"] is True, degenerate_view)
+check("get_budget_votes: percentages are of the whole pool",
+      abs(degenerate_view["percentages"]["Bob"] - 55.6) <= 0.2
+      and abs(degenerate_view["percentages"]["Alice"] - 22.2) <= 0.2,
+      degenerate_view["percentages"])
+check("get_budget_votes: a voted small pool is not a flat split",
+      degenerate_view["equal_split"] is False, degenerate_view)
 
 # A vote cast for a terminating agent must count: terminating agents are alive.
 term = workdir()
@@ -218,7 +220,7 @@ check("budget: terminating agents appear in the percentages",
       term_view["percentages"])
 term_budgets = gov.allocate(str(term), 2, ALIVE3, 300, 20)
 check("budget: terminating agents get a full budget",
-      near(term_budgets["Bob"], 153.333), term_budgets)
+      near(term_budgets["Bob"], 166.667), term_budgets)
 
 # get_budget_votes is the anonymous view: percentages + own vote only.
 check("get_budget_votes: only percentages, own vote and the flag",

@@ -1,8 +1,9 @@
 """GOV: time-budget voting and proposals, stored on the host.
 
 Two mechanisms live here:
-  * budget voting - every agent may give its share of the distributable pool
-    D = TOTAL - N*MROT to other agents; votes decide the NEXT round's budgets;
+  * budget voting - every agent may give its share of the round budget to other
+    agents; votes decide the NEXT round's budgets. MROT is NOT a base or a
+    reserve: it is only the spawn threshold (`total/(n+1) >= mrot`, U-014);
   * proposals - spawn / archive / to-admin, closed by quorum + strict majority
     (the proposer's auto-yes counts in the majority) `PROPOSAL_WINDOW` rounds
     after creation and applied at the start of the following round.
@@ -31,10 +32,10 @@ TOOL_NAMES = ("vote_budget", "get_budget_votes", "propose_spawn",
 TOOLS_SCHEMA = [
     {"type": "function", "function": {
         "name": "vote_budget",
-        "description": "Give your share of the round's distributable time to "
-                       "other living agents. You cannot vote for yourself and "
-                       "cannot change the vote; it decides the next round's "
-                       "budgets. An unused vote is spread over everyone.",
+        "description": "Give your share of the round budget to other living "
+                       "agents. You cannot vote for yourself and cannot change "
+                       "the vote; it decides the next round's budgets. An "
+                       "unused vote is spread over everyone.",
         "parameters": {"type": "object", "properties": {
             "names": {"type": "array", "items": {"type": "string"},
                       "description": "agent names from list_agents"}},
@@ -151,20 +152,24 @@ def _split_share(votes: dict, alive: list[str], distributable: float) -> dict:
 
 
 def _budget_numbers(votes: dict, alive: list[str], total_pool_s: float,
-                    mrot_s: float) -> tuple[dict, dict, bool]:
-    """(budgets, percentages of D, equal_split?) for one set of votes."""
+                    mrot_s: float = DEFAULT_MROT_S) -> tuple[dict, dict, bool]:
+    """(budgets, percentages of TOTAL, equal_split?) for one set of votes.
+
+    The round budget is the whole `TOTAL`; votes distribute it between agents.
+    MROT is NOT a guaranteed base and is NOT subtracted (U-014): it is only the
+    spawn threshold (see `_spawn_allowed`). The parameter is kept because the
+    public tool signatures still carry it.
+    """
     count = len(alive)
     if count == 0:
         return {}, {}, False
-    distributable = total_pool_s - count * mrot_s
-    if distributable <= 0:                  # degenerate config: keep the world running
-        each = total_pool_s / count
-        return ({name: round(each, 3) for name in alive},
+    pool = max(0.0, total_pool_s)
+    if pool <= 0:                           # degenerate config: zero budgets
+        return ({name: 0.0 for name in alive},
                 {name: round(100.0 / count, 1) for name in alive}, True)
-    alloc = _split_share(votes, alive, distributable)
-    budgets = {name: round(mrot_s + alloc[name], 3) for name in alive}
-    aspects = {name: round(alloc[name] / distributable * 100.0, 1)
-               for name in alive}
+    alloc = _split_share(votes, alive, pool)
+    budgets = {name: round(alloc[name], 3) for name in alive}
+    aspects = {name: round(alloc[name] / pool * 100.0, 1) for name in alive}
     # Rounding drift: keep the published percentages summing to exactly 100.
     drift = round(100.0 - sum(aspects.values()), 1)
     if abs(drift) >= 0.05 and alive:
