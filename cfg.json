@@ -8,9 +8,9 @@
     "host": "127.0.0.1",
     "port": 8090,
     "max_tokens": 600,
-    "temperature": 1.0,
-    "top_p": 0.95,
-    "top_k": 64
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20
   },
   "agents": [
     { "name": "Alice" },

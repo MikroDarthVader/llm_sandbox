@@ -305,7 +305,7 @@ gov — циан, reasoning — фиолетовый. Документ допи�
 | `memory.share_of_context` | 0.07 | `memory.char_limit`, `memory.render` | доля живого контекста; лимит в символах — оценка 4 симв/токен |
 | `llm.host` | 127.0.0.1 | `runner.load_cfg` | принудительно loopback |
 | `llm.port` | 8090 | `runner.load_cfg` | фолбэк: env от `run.py` и `setup.json` важнее |
-| `llm.max_tokens`, `temperature`, `top_p`, `top_k` | 600 / 1.0 / 0.95 / 64 | `agents.LLMAgent` | живые |
+| `llm.max_tokens`, `temperature`, `top_p`, `top_k` | 600 / 0.7 / 0.8 / 20 | `agents.LLMAgent` | живые |
 | `agents[].name` | Alice, Bob, Carol | `runner.load_world` | только при создании мира |
 
 Мёртвых ключей нет: `agent_type`, `agents[].behavior`, `stub`, `pause_each_round`,
@@ -356,6 +356,11 @@ Write-only ключи (15, пишутся и не читаются): `api_auth`,
 `setup.py` не использует старые формулы KV напрямую: `kv_profile` выводит диапазон «lo..hi» из
 GGUF-метаданных, `plan_context` считает `ctx_safe..ctx_max` из свободной VRAM, веса, буфера
 1280 MiB и фиксированного SWA-оверхеда. Живой контекст фиксируется в `setup.json.ctx`.
+
+С 2026-12-07 (U-015) работает переносимая CUDA-сборка llama.cpp **b13051** из
+`resources/llama.cpp` (путь — `setup.json.llama_exe`), а не winget-сборка b12765; модель —
+Qwen3.5-9B Q4_K_S. `build_server_cmd` не менялся: те же флаги, thinking гасится
+`chat_template_kwargs.enable_thinking: false` в `llm.py` и `--reasoning-budget 0`.
 
 `build_server_cmd` ([setup.py:2566-2597](../setup.py#L2566-L2597)) собирает команду из кеша и
 `llama_flags`: `-m <model> --host 127.0.0.1 --port <port> --jinja`; `-c <ctx>`, `-fa on`,
@@ -514,6 +519,25 @@ MROT 20 s: без голосов каждому ходу 100 s). Это тест
   договариваться. Артефакты: `worlds/test_010`, `worlds/test_012`, `worlds/test_013` — на
   машине прогона, в этом клоне отсутствуют (в git не входят); итоги — этот раздел.
 
+### 2026-12-07 (вечер), смена модели на Qwen3.5-9B (U-015)
+
+**Что запускали:** `python setup.py --llama resources/llama.cpp --model
+…Qwen3.5-9B-Q4_K_S.gguf --ctx 16384`. Сервер поднялся на b13051, `/props` вернул 16384,
+keyless-проба — 401. Docker-фаза не прошла: в песочнице агента Docker Desktop не поднимается
+(WSL `E_ACCESSDENIED`), поэтому живого мира и `--smoke` на новой модели ещё не было; это
+ограничение среды, а не проекта.
+
+**Замеры и пробы (2026-12-07, машина — из `setup.json`):**
+
+- decode **42.2–42.6 t/s** при ctx 16384 (Q4_K_S, `-ngl 999`, `-fa on`, `-np 1`), prompt-cache
+  работает (`cache_n` растёт от 2.4k);
+- «финал после tool result» (точный failure mode Gemma): **30/30** генераций дали текст,
+  **0 пустых** — и на temp 1.0/0.95/64, и на temp 0.7/0.8/20;
+- tool-loop проба (20 генераций, фейковые результаты tool): 0 пустых, все 20 — валидные
+  tool calls; модель иногда пишет текст перед вызовом (шаблон Qwen это разрешает) — рантайм
+  это поддерживает;
+- на Qwen пустых EOS-финалов не наблюдалось; nudge оставлен без изменений.
+
 Артефакты всех прогонов — `worlds/test_00N/world_state/logs/` (в git не входят).
 **Состояние на 2026-12-07:** E1–E4 закрыты (E4 — 2026-12-07), живой `setup.py --smoke` и миры
 `test_001`–`test_005`, `test_010`/`test_012`/`test_013` прошли; сервисы остановлены после
@@ -544,11 +568,11 @@ MROT 20 s: без голосов каждому ходу 100 s). Это тест
 Ограничения, принятые сознательно: нет токенизатора (лимиты в символах: память — оценка от
 доли контекста, чаты/чтение — фиксированные); нет per-round safety
 timeout 900 s; нет учёта изменений среды; промпты — не целевая конституция; агенты заданы
-списком в `cfg.json`, спавна нет. Gemma 4 E4B иногда завершает ход чистым EOS после tool result
-(баг canonical-шаблона/модели, не сети; проверено живым A/B, §6). Путь «патчить canonical
-chat-template через `--chat-template-file`» проверен и отклонён: выигрыша нет, вариант с
-закрытием хода даёт эхо служебных маркеров в вывод. Остаётся nudge как resilience; кандидаты —
-путь `/completion` + `/apply-template` или смена модели. См. §6 и `working_notes.md` §0.
+списком в `cfg.json`, спавна нет. EOS-only финалы (пустой ответ после tool result) наблюдались
+у Gemma 4 E4B — семейный дефект; 2026-12-07 модель заменена на Qwen3.5-9B (U-015), на пробах
+Qwen пустых нет (§6), nudge оставлен как resilience. Шаблонный маршрут Gemma отклонён: патч
+canonical chat-template не даёт выигрыша, вариант «закрыть ход» даёт эхо служебных маркеров.
+См. §6 и `working_notes.md` §0.
 
 ## 8. Тесты
 
@@ -573,13 +597,15 @@ memory/tools/runner/context/runlog; `worlds` — manifest/deploy/run/lock; `soci
 исключение из «полностью офлайн», а не норма. Живой прогон с Docker/GPU/LLM — отдельный шаг
 (см. `working_notes.md` §2.3). При правках E1–E4 (2026-12-06/07), после изменений памяти и
 промпта, а также после U-014 (MROT/пауза, 2026-12-07) все восемь наборов прогнаны и зелёные;
-живые 10-раундовые прогоны — §6.
+живые 10-раундовые прогоны — §6. 2026-12-07 (U-015, смена модели): `py_compile` зелёный,
+шесть наборов из восьми зелёные; `test_setup_flows`/`test_setup_scenarios` не запустились из-за
+Windows-прав на `tests/.work` в песочнице агента — перегнать вне песочницы.
 
 ## 9. Артефакты и раскладка
 
 | Путь | Что это | В git | Состояние в этом клоне |
 |---|---|---|---|
-| `resources/llama.cpp/`, `resources/models/` | переносимая CUDA-сборка и GGUF | нет | отсутствуют; сборка и модель берутся из машинного кеша `setup.json` |
+| `resources/llama.cpp/`, `resources/models/` | переносимая CUDA-сборка и GGUF | нет | есть локально: llama.cpp b13051 (CUDA 12.4) и Qwen3.5-9B Q4_K_S; пути — `setup.json`, в git не входят |
 | `worlds/` | миры, создаёт `deploy.py` | нет | локально лежат `test_001`–`test_005`; `test_010`/`test_012`/`test_013` из сессии continuation в этом клоне отсутствуют (остались на машине прогона), их итоги — §6 |
 | `world_state/` | состояние мира (логи, агенты, чаты, gov, fs, lock) | нет | отсутствует; создаётся `run.py` |
 | `logs/` | `setup.log`, `llama-server.log`, `report.txt` | нет | есть все три после live-прогонов 2026-12-07 |

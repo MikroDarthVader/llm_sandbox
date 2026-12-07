@@ -44,9 +44,9 @@ def build_user_message(agent: str, round_n: int, budget_s: float, task: str,
                        broadcast: str = "") -> str:
     """The volatile part of the prompt: identity, round, budget, task.
 
-    The message ends with the task; there is no extra initiator line - the
-    EOS-only tool-loop bug it worked around is fixed in the chat template
-    itself (prepare_gemma4_template in setup.py).
+    The message ends with the task; there is no extra initiator line. The
+    EOS-only tool loop is handled by the single nudge after an empty final
+    (agents.py); the model-specific chat-template patch was rejected (U-013).
     """
     message = (f"Your name: {agent}. Round {round_n}. "
                f"Your budget: {budget_s:.1f}s.")
