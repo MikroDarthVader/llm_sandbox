@@ -70,7 +70,7 @@ L1-прогон не заменяет L0: compose-валидация выпол�
 | `--ctx N` | контекст | применяется в `context`; при живом сервере с той же моделью только предупреждает — нужен рестарт сервера |
 | `--device N` | индекс CUDA-устройства | проверяется по `--help`: без флага `--device` значение игнорируется с предупреждением |
 | `--llama PATH` | путь к `llama-server.exe` или папке | папка ищет `llama-server.exe`; для унифицированного `llama.exe` подставляется подкоманда `serve` |
-| `--llama-tag TAG` | тег сборки llama.cpp (например `b7075`) | действует только при свежей установке; при найденном бинарнике не влияет |
+| `--llama-tag TAG` | тег сборки llama.cpp (например `b7075`) | применяется, только когда GitHub API недоступен: при живом API тег найденного релиза имеет приоритет; при найденном бинарнике не влияет |
 | `--no-start` | сервер не запускать | при неготовом/чужом сервере логирует состояние и возвращает `ok`; при чужой модели на порту — `fail` |
 | `--smoke` | L1: один реальный раунд в контейнере + проверка изоляции LLM | деплоит `worlds/setup_smoke`, поднимает compose через `run.py`, проверяет `gen`+`tool`, пробует 401 из контейнера, гасит compose; под `--check` не запускается |
 | `--color auto\|always\|never` | ANSI-цвета | `auto` = только терминал; `NO_COLOR` выключает |
@@ -315,7 +315,7 @@ python setup.py --no-start               # ничего не запускать,
 python setup.py --model D:\models\x.gguf # конкретная модель (путь работает всегда)
 python setup.py --port 8090 --ctx 65536  # смена порта/контекста
 python setup.py --llama D:\llama.cpp     # своя сборка (папка или exe)
-python setup.py --llama-tag b7075        # только для свежей установки
+python setup.py --llama-tag b7075        # только когда API GitHub недоступен
 python setup.py --device 0               # индекс CUDA-устройства
 python setup.py --color always           # auto | always | never
 ```
@@ -343,7 +343,7 @@ python setup.py --color always           # auto | always | never
 | `daemon did not come up within 300s` | первый старт: обновление WSL2 или лицензия | дощёлкать диалоги Docker Desktop и перезапустить setup |
 | `no NVIDIA GPU found` | нет `nvidia-smi`/драйвера | поставить драйвер NVIDIA; AMD и CPU не поддерживаются |
 | `this build has no --jinja` | старая сборка llama.cpp | обновить сборку: удалить `resources/llama.cpp` и запустить setup, либо `--llama <путь>`/`--llama-tag` |
-| ошибка TLS на `api.github.com` | провайдер режет цепочку сертификатов | setup идёт через зеркала, затем fallback без проверки TLS с предупреждением |
+| ошибка TLS на `api.github.com` | провайдер/хранилище сертификатов не отдают цепочку | setup идёт через зеркала; встроенный fallback без проверки TLS сейчас не срабатывает (§11.2); обход — задать `SSL_CERT_FILE` на валидный CA-бандл (например, `ca-bundle.crt` из Git for Windows) |
 | `the model does not fit` / `~N MiB of VRAM short` | VRAM занята или квант велик | закрыть лишнее, `--ctx` поменьше, квант меньше |
 | сервер падает с OOM при старте | контекст больше, чем выдержала карта | `--ctx` поменьше; смотреть хвост `logs/llama-server.log` |
 | `venv has reduced integrity` | папка проекта помечена Low (песочница) | миры пойдут системным Python; для полноценного venv: `icacls <путь> /setintegritylevel (OI)(CI)Medium`, удалить `venv`, `python setup.py --reset` |
@@ -407,7 +407,8 @@ python tests\test_setup_scenarios.py
 | Smoke | `--check --smoke` возвращает `ok`, хотя раунд не запускался; smoke-мир имеет `D=0` (`pool=20`, `mrot=20`) | [setup.py:2844-2846](../setup.py#L2844-L2846), [setup.py:2863-2865](../setup.py#L2863-L2865) |
 | Изоляция | сборка без `--api-key` — предупреждение; `wrong-key`/`unknown` — предупреждение и `ok`; `open` перезапускается с ключом, но при `--check`/`--no-start` — `fail`; 2xx из контейнера — предупреждение, не остановка | [setup.py:2711-2713](../setup.py#L2711-L2713), [setup.py:2723-2737](../setup.py#L2723-L2737), [setup.py:2776-2782](../setup.py#L2776-L2782), [setup.py:2898-2904](../setup.py#L2898-L2904) |
 | Ключ | при `--port`/некоторых `loading`-ветках отвергнутый ключ не восстанавливается, `phase_server` возвращает `ok` | [setup.py:2723-2737](../setup.py#L2723-L2737) |
-| CLI | `--llama-tag` действует только при свежей установке | `install_llama`, `apply_overrides` |
+| Сеть | fallback без проверки TLS не срабатывает: `urllib` заворачивает `SSLCertVerificationError` в `URLError`, `except ssl.SSLCertVerificationError` не ловит его и обрывает перебор кандидатов | `http_bytes`, [setup.py:436-441](../setup.py#L436-L441) |
+| CLI | `--llama-tag` игнорируется при живом GitHub API (тег найденного релиза важнее) | `install_llama`, `apply_overrides` |
 | Вопросы | `ask_choice` после трёх неудач молча возвращает дефолт | `ask_choice` |
 | Кеш | 15 write-only ключей; `smoke_level` может быть устаревшим | `Cache` |
 | Контекст | `plan_context`-фактор `layer_bytes` умножает `(k+v)` на 2.0 дважды; не чинить без замера | `kv_profile` |
